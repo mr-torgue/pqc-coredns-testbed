@@ -40,8 +40,7 @@ quic://.:853 {
     resolver {
         hints "named.root"
         anchor "trust-anchors.xml"
-        clientType "doq"
-#        nofallback
+        clients "udp" "tcp" "doq"
         notlsverify
     }
 }
@@ -58,14 +57,13 @@ quic://.:1853 {
     resolver {
         hints "named.root"
         anchor "trust-anchors.xml"
-        clientType "doq"
-#        nofallback
+        clients "udp" "tcp" "doq"
         notlsverify
     }
 }
 
 # TLS Resolver
-tls://.:8853 {
+tls://.:853 {
     errors
     log
     debug
@@ -73,14 +71,13 @@ tls://.:8853 {
     resolver {
         hints "named.root"
         anchor "trust-anchors.xml"
-        clientType "dot"
-#        nofallback
+        clients "udp" "tcp" "dot"
         notlsverify
     }
 }
 
 # TLS Resolver
-tls://.:18853 {
+tls://.:1853 {
     errors
     log
     debug
@@ -88,8 +85,7 @@ tls://.:18853 {
     resolver {
         hints "named.root"
         anchor "trust-anchors.xml"
-        clientType "dot"
-#        nofallback
+        clients "udp" "tcp" "dot"
         notlsverify
     }
 }
