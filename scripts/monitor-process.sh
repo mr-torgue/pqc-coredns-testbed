@@ -164,9 +164,10 @@ if [ -n "$CONFIG_DIR" ]; then
         trap - EXIT INT TERM
         if [ "${#BGPIDS[@]}" -gt 0 ]; then
             for p in "${BGPIDS[@]}"; do
-                # Signal child processes (e.g., tcpdump under sudo) as well as the wrapper PID
-                pkill -INT -P "$p" 2>/dev/null || true
-                kill -INT "$p" 2>/dev/null || true
+                # Signal child processes (e.g., tcpdump under sudo) as well as the wrapper PID.
+                # TERM, not INT: background jobs of a non-interactive shell ignore SIGINT
+                pkill -TERM -P "$p" 2>/dev/null || true
+                kill -TERM "$p" 2>/dev/null || true
             done
             sleep 1
             for p in "${BGPIDS[@]}"; do
@@ -177,7 +178,9 @@ if [ -n "$CONFIG_DIR" ]; then
         fi
         echo "Done. Results in $PWD"
     }
-    trap 'echo; cleanup' EXIT INT TERM
+    # exit after the cleanup, otherwise the sampling loop below keeps running
+    trap cleanup EXIT
+    trap 'echo; cleanup; exit 0' INT TERM
 
     COREDNS_LOG=/var/log/coredns.log
     if [ -f "$COREDNS_LOG" ]; then
