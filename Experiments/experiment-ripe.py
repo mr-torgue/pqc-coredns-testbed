@@ -138,10 +138,17 @@ def get_assigned_probes(msm_id):
     return [p if isinstance(p, int) else p.get("id") for p in probes]
 
 
-def print_assigned_probes(msm_id, requested=None):
-    """Print the probe ids Atlas assigned to a measurement and verify that
-    the expected amount of probes was selected."""
-    ids = get_assigned_probes(msm_id)
+def print_assigned_probes(msm_id, requested=None, timeout=120, poll_interval=5):
+    """Poll until Atlas has assigned probes to the measurement (assignment is
+    asynchronous), print the selected probe ids and verify that the expected
+    amount of probes was selected."""
+    deadline = time.time() + timeout
+    ids = []
+    while time.time() < deadline:
+        ids = get_assigned_probes(msm_id)
+        if ids:
+            break
+        time.sleep(poll_interval)
     print("Measurement %s selected probes (%d): %s" % (msm_id, len(ids), ids))
     if requested is not None and len(ids) < requested:
         raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
@@ -649,7 +656,9 @@ def main():
         reused = get_assigned_probes(args.reuse_id)
         print("Selected probes (from measurement %d): %s" % (args.reuse_id, reused))
     else:
-        print("Selected probes will be printed after each measurement is created")
+        # area/country/msm sources are only a request; Atlas assigns the
+        # concrete probe ids when each measurement is created (printed then)
+        print("Random probe selection: assigned probe ids are printed after each measurement is created")
 
     # fetch CoreFiles from resolver / nameserver
     resolver_corefile = None
