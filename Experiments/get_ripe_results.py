@@ -11,7 +11,9 @@ import json
 import os
 import time
 import base64
+import dns.flags
 import dns.message
+import dns.rcode
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -25,9 +27,14 @@ from ripe.atlas.cousteau import (
 load_dotenv()
 ATLAS_API_KEY = os.getenv("ATLAS_API_KEY")
 
-# Status names reported by the Atlas API for a measurement that will not
-# produce any more results.
-FINISHED_STATUSES = {"stopped", "timed out", "deleted"}
+# Atlas measurement status ids / names that will not produce any more results
+# (0 Specified, 1 Scheduled, 2 Ongoing are still active; see
+# https://atlas.ripe.net/docs/apis/rest-api-reference/#measurements)
+FINISHED_STATUS_IDS = {4, 5, 6, 7, 8}
+FINISHED_STATUSES = {"stopped", "forced to stop", "no suitable probes", "failed",
+                     "archived", "denied", "canceled", "cancelled"}
+# statuses meaning the measurement could not run at all
+FAILED_STATUSES = {"no suitable probes", "failed", "denied", "canceled", "cancelled"}
 
 '''
 writes the file to a CSV
@@ -72,25 +79,32 @@ def parse_description(description):
 parses the abuf if available so that we know the domain name and rcode
 '''
 def parse_dns_message(encoded_msg):
+    # rows of failed queries (timeouts etc.) have no abuf (NaN)
+    if not isinstance(encoded_msg, str) or not encoded_msg:
+        return None, None, None
     try:
         binary_msg = base64.b64decode(encoded_msg)
         msg = dns.message.from_wire(binary_msg)
         qname = msg.question[0].name.to_text() if msg.question else None
-        rcode = msg.rcode() if msg.flags else None
-        return qname, rcode
+        rcode = dns.rcode.to_text(msg.rcode())
+        tc = bool(msg.flags & dns.flags.TC)
+        return qname, rcode, tc
     except Exception as e:
         print(f"Error parsing message: {e}")
-        return None, None
+        return None, None, None
 
 '''
 GET /api/v2/measurements/{msm_id}/ and return the measurement dict (or None)
 '''
-def get_measurement(msm_id, key=None):
-    # send the API key so the full measurement object (incl. probes and
-    # probes_count) is returned; without a key those fields may be missing
+def get_measurement(msm_id, key=None, with_probes=False):
+    # the Atlas API has no "probes_count" field: the number of probes is in
+    # probes_requested / probes_scheduled / participant_count, and the probe
+    # id list is only returned when explicitly asked for via
+    # ?optional_fields=probes
     request = AtlasRequest(**{"url_path": "/api/v2/measurements/%d/" % int(msm_id),
                               "key": key or ATLAS_API_KEY})
-    (is_success, response) = request.get()
+    params = {"optional_fields": "probes"} if with_probes else {}
+    (is_success, response) = request.get(**params)
     if is_success and isinstance(response, dict):
         return response
     print("Failed to fetch measurement %s" % (msm_id))
@@ -103,33 +117,58 @@ def get_measurement_status(msm_id):
     measurement = get_measurement(msm_id)
     if measurement is None:
         return None
-    if measurement.get("stopped"):
-        return "Stopped"
+    return status_name(measurement)
+
+def status_name(measurement):
     status = measurement.get("status")
     if isinstance(status, dict):
-        return status.get("name", "")
+        return status.get("name", "") or ""
     return str(status) if status is not None else ""
+
+def status_is_finished(measurement):
+    status = measurement.get("status")
+    if isinstance(status, dict) and status.get("id") in FINISHED_STATUS_IDS:
+        return True
+    return status_name(measurement).lower() in FINISHED_STATUSES
 
 '''
 True once the measurement will not produce more results
 '''
 def is_measurement_finished(msm_id):
-    status = get_measurement_status(msm_id)
-    if status is None:
+    measurement = get_measurement(msm_id)
+    if measurement is None:
         return False
-    return status.lower() in FINISHED_STATUSES
+    return status_is_finished(measurement)
+
+'''
+probe ids from a measurement object fetched with optional_fields=probes
+'''
+def probe_ids_of(measurement):
+    ids = []
+    for p in (measurement or {}).get("probes") or []:
+        if isinstance(p, dict):
+            p = p.get("id")
+        if p is not None:
+            ids.append(int(p))
+    return ids
+
+'''
+number of probes Atlas scheduled for a measurement (0 if unknown yet)
+'''
+def scheduled_probe_count(measurement):
+    if not measurement:
+        return 0
+    for field in ("probes_scheduled", "participant_count"):
+        value = measurement.get(field)
+        if value:
+            return int(value)
+    return len(probe_ids_of(measurement))
 
 '''
 number of probes assigned to a measurement (0 if unknown)
 '''
 def get_assigned_probe_count(msm_id):
-    measurement = get_measurement(msm_id)
-    if measurement is None:
-        return 0
-    probes = measurement.get("probes")
-    if isinstance(probes, list):
-        return len(probes)
-    return int(measurement.get("probes_count") or 0)
+    return scheduled_probe_count(get_measurement(msm_id, with_probes=True))
 
 '''
 poll the measurement status until it is finished or the timeout expires
@@ -138,11 +177,12 @@ returns True if the measurement is finished
 def wait_for_measurement_finished(msm_id, timeout=3600, poll_interval=15, verbose=True):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        status = get_measurement_status(msm_id)
+        measurement = get_measurement(msm_id)
+        status = status_name(measurement) if measurement is not None else None
         if status is None:
             if verbose:
                 print("Could not fetch status of measurement %s, retrying..." % (msm_id))
-        elif status.lower() in FINISHED_STATUSES:
+        elif status_is_finished(measurement):
             if verbose:
                 print("Measurement %s is finished (status: %s)" % (msm_id, status))
             return True
@@ -158,7 +198,7 @@ fetch all results of a measurement (optionally limited to start/stop/probes)
 returns a list of result dicts (empty list if none available yet)
 '''
 def fetch_results(msm_id, start=None, stop=None, probe_ids=None):
-    kwargs = {"msm_id": msm_id}
+    kwargs = {"msm_id": msm_id, "key": ATLAS_API_KEY}
     if start is not None:
         kwargs["start"] = start
     if stop is not None:
@@ -177,9 +217,10 @@ turn a list of raw atlas results into a dataframe with qname/rcode/metadata colu
 def results_to_dataframe(results, label="", algorithm="", strategy=""):
     df = pd.DataFrame(pd.json_normalize(results))
     if "result.abuf" in df.columns:
-        df[['qname', 'rcode']] = df["result.abuf"].apply(
-            lambda x: pd.Series(parse_dns_message(x))
-        )
+        parsed = df["result.abuf"].apply(parse_dns_message)
+        df["qname"] = [p[0] for p in parsed]
+        df["rcode"] = [p[1] for p in parsed]
+        df["tc"] = [p[2] for p in parsed]
     if algorithm != "":
         df = df.assign(algorithm=algorithm)
     if strategy != "":
@@ -200,7 +241,12 @@ def wait_for_results(msm_id, label="", algorithm="", strategy="",
     deadline = time.time() + timeout
     while time.time() < deadline:
         results = fetch_results(msm_id)
-        finished = is_measurement_finished(msm_id)
+        measurement = get_measurement(msm_id)
+        finished = measurement is not None and status_is_finished(measurement)
+        if finished and not results and status_name(measurement).lower() in FAILED_STATUSES:
+            print("Measurement %s ended with status '%s' without results" % (
+                msm_id, status_name(measurement)))
+            return None
         if results and (finished or (expected_results and len(results) >= expected_results)):
             if verbose:
                 print("Measurement %s: %d results available (finished=%s)" % (msm_id, len(results), finished))
@@ -222,33 +268,36 @@ def get_results_from_label(label, write_to_csv=True):
     kwargs = {
         "description__contains": f"\"label\": \"{label}\"",
         "mine": True,
+        "page_size": 500,
     }
-    url_path = "/api/v2/measurements"
-    request = AtlasRequest(**{"url_path": url_path})
+    url_path = "/api/v2/measurements/"
+    request = AtlasRequest(**{"url_path": url_path, "key": ATLAS_API_KEY})
     (is_success, response) = request.get(**kwargs)
+    if not is_success:
+        print("Failed to fetch measurements for label %s: %s" % (label, response))
+        return (None, None)
     results = response["results"]
-    print("Found %d results for label %s" % (response["count"], label))
+    print("Found %d measurements for label %s" % (response["count"], label))
     if results == []:
         print("No results for label %s!" % (label))
         return (None, None)
-    elif is_success:
+    else:
         df_measurements = pd.DataFrame(pd.json_normalize(results))
         df_measurements = df_measurements.assign(label="%s" % (label))
         ids = df_measurements["id"].astype(int).tolist()
         return get_results(ids)
-    else:
-        print("Failed to fetch results")
-        return (None, None)
 
 '''
 gets the measurement information for given ids
 '''
 def get_measurements_with_metadata(ids, label):
+    # the list filter is id__in (a plain "id" filter only takes one value)
     kwargs = {
-        "id": ", ".join([str(x) for x in ids])
+        "id__in": ",".join([str(x) for x in ids]),
+        "page_size": max(len(ids), 1),
     }
-    url_path = "/api/v2/measurements"
-    request = AtlasRequest(**{"url_path": url_path})
+    url_path = "/api/v2/measurements/"
+    request = AtlasRequest(**{"url_path": url_path, "key": ATLAS_API_KEY})
     (is_success, response) = request.get(**kwargs)
     if is_success:
         results = response["results"]
@@ -307,11 +356,10 @@ def get_results(ids, wait=True, timeout=3600, poll_interval=30):
         print("Could not find measurements")
         return (None, None)
     for msm_id in ids:
-        measurement = Measurement(id=msm_id)
+        measurement = Measurement(id=msm_id, key=ATLAS_API_KEY)
         algorithm, strategy, label = parse_description(measurement.description)
-        if algorithm == "" or strategy == "":
-            print("We expect 'algorithm' and 'strategy' to be set in the tags!")
-            return (df_measurements, None)
+        if algorithm == "" and strategy == "" and label == "":
+            print("Warning: no {\"algorithm\", \"strategy\", \"label\"} json in the description of %d" % msm_id)
         if wait:
             expected = get_assigned_probe_count(msm_id)
             df = wait_for_results(msm_id, label=label, algorithm=algorithm,
