@@ -146,66 +146,99 @@ def get_assigned_probes(msm_id):
     return probe_ids_of(get_measurement(msm_id, with_probes=True))
 
 
-def print_assigned_probes(msm_id, requested=None, timeout=180, poll_interval=10):
-    """Print the probes Atlas assigned to a measurement and verify the count.
+def format_ids(ids, limit=10):
+    """Short representation of a (possibly huge) probe id list."""
+    ids = list(ids)
+    if len(ids) <= limit:
+        return str(ids)
+    return "[%s, ... (%d more)]" % (", ".join(map(str, ids[:limit])), len(ids) - limit)
 
-    Atlas schedules probes asynchronously: right after creation the
-    measurement is "Specified" and probes_scheduled / the probe list are still
-    empty. Wait until it left that state (or the probe list is complete), and
-    only abort when Atlas definitively scheduled fewer probes than requested.
-    The probe id list is only returned with ?optional_fields=probes.
+
+def save_probe_ids(out_dir, name, ids):
+    """Write a full probe id list (one id per line) and return the path."""
+    if out_dir is None:
+        return None
+    path = Path(out_dir) / ("probes-%s.txt" % name)
+    path.write_text("".join("%d\n" % i for i in sorted(ids)))
+    return path
+
+
+def compare_with_pinned(ids, pinned, what):
+    """Print how a set of probe ids relates to the pinned probes."""
+    if not pinned:
+        return
+    ids, pinned = set(ids), set(pinned)
+    outside = ids - pinned
+    missing = pinned - ids
+    print("  %s: %d/%d pinned probes present, %d not pinned%s%s" % (
+        what, len(ids & pinned), len(pinned), len(outside),
+        ("; missing: %s" % format_ids(sorted(missing))) if missing else "",
+        ("; NOT PINNED: %s" % format_ids(sorted(outside))) if outside else ""))
+
+
+def print_assigned_probes(msm_id, requested=None, pinned=None, out_dir=None,
+                          timeout=300, poll_interval=10, stable_polls=6):
+    """Wait until Atlas finished scheduling the probes of a measurement,
+    print a summary and return (probe ids, scheduled count, status).
+
+    Scheduling is asynchronous and gradual: right after creation the
+    measurement is "Specified", and while it is "Scheduled" probes_scheduled
+    keeps growing (e.g. 827 -> 999 of 1000). So wait until the requested
+    number is reached, the count did not change for `stable_polls` polls, or
+    the timeout expires. The probe id list is only returned with
+    ?optional_fields=probes, in no particular order.
     """
     deadline = time.time() + timeout
-    measurement, ids, count, status = None, [], 0, ""
+    ids, count, status = [], 0, ""
+    last_count, unchanged = None, 0
     while True:
         m = get_measurement(msm_id, with_probes=True)
         if m is not None:
-            measurement = m
             ids = probe_ids_of(m)
             count = max(scheduled_probe_count(m), len(ids))
             status = status_name(m)
-            status_id = (m.get("status") or {}).get("id") if isinstance(m.get("status"), dict) else None
-            scheduled = status_id not in (None, 0) and status.lower() != "specified"
             if status.lower() in FAILED_STATUSES:
                 break
-            if ids and (requested is None or len(ids) >= requested):
+            if requested and count >= requested:
                 break
-            # once scheduled, probes_scheduled is final (no need to wait longer)
-            if scheduled and count:
-                break
+            if count and count == last_count:
+                unchanged += 1
+                if unchanged >= stable_polls:
+                    break
+            else:
+                unchanged = 0
+            last_count = count
         if time.time() >= deadline:
             break
         time.sleep(poll_interval)
 
-    print("Measurement %s (status: %s) scheduled %d probes (requested %s): %s" % (
+    path = save_probe_ids(out_dir, msm_id, ids) if ids else None
+    print("Measurement %s (status: %s): %d probes scheduled (requested %s): %s%s" % (
         msm_id, status or "unknown", count, requested,
-        ids if ids else "probe id list not available yet"))
-    if measurement is None:
-        print("Warning: could not fetch measurement %s to verify its probes" % msm_id)
-        return ids
-    if status.lower() in FAILED_STATUSES:
-        raise RuntimeError("Measurement %s could not run (status: %s)" % (msm_id, status))
-    if requested is not None and count < requested:
-        if count == 0:
-            # scheduling can take a while on busy days; do not abort on it
-            print("Warning: Atlas did not report scheduled probes for measurement %s within %ds"
-                  % (msm_id, timeout))
-        else:
-            raise RuntimeError("Measurement %s scheduled only %d probes, but %d were requested"
-                               % (msm_id, count, requested))
-    return ids
+        format_ids(ids) if ids else "probe id list not available yet",
+        (" -> full list in %s" % path) if path else ""))
+    if ids:
+        compare_with_pinned(ids, pinned, "scheduled probes")
+    if requested and 0 < count < requested:
+        print("WARNING: measurement %s: only %d/%d probes scheduled" % (msm_id, count, requested))
+    elif requested and count == 0 and status.lower() not in FAILED_STATUSES:
+        print("WARNING: Atlas did not report scheduled probes for measurement %s within %ds"
+              % (msm_id, timeout))
+    return ids, count, status
 
 
-def verify_result_probes(df, requested, msm_id):
-    """Check on the actual results how many distinct probes reported
-    (creation-time counts only say what Atlas scheduled)."""
+def verify_result_probes(df, requested, msm_id, pinned=None):
+    """Check on the actual results which probes reported (creation-time
+    counts only say what Atlas scheduled)."""
     if df is None or not requested:
         return
-    n = int(df["prb_id"].nunique()) if "prb_id" in df.columns else 0
+    reported = set(int(x) for x in df["prb_id"].dropna().unique()) if "prb_id" in df.columns else set()
+    n = len(reported)
     if n >= requested:
         print("Probe check OK for measurement %s: %d/%d probes reported results" % (msm_id, n, requested))
     else:
         print("WARNING: measurement %s: only %d/%d probes reported results" % (msm_id, n, requested))
+    compare_with_pinned(reported, pinned, "probes with results")
 
 
 class ProbeSelection:
@@ -225,11 +258,11 @@ class ProbeSelection:
     def requested(self):
         return sum(int(getattr(src, "requested", 0) or 0) for src in self.sources)
 
-    def pin_from(self, msm_id, timeout, poll_interval):
-        """Pin the probes of the first (random) measurement."""
+    def pin_from(self, msm_id, ids, timeout, poll_interval, out_dir=None):
+        """Pin the probes of the first (random) measurement (`ids`: its
+        scheduled probe ids, may be empty when Atlas did not publish them)."""
         if not self.random or self.pinned is not None:
             return
-        ids = get_assigned_probes(msm_id)
         if not ids:
             # the probe id list is not always published right away; the
             # probes that delivered results are the ground truth
@@ -240,10 +273,12 @@ class ProbeSelection:
             if df is not None and "prb_id" in df.columns:
                 ids = sorted(int(x) for x in df["prb_id"].dropna().unique())
         if ids:
-            self.pinned = ids
-            self.sources = [AtlasSource(type="probes", value=",".join(map(str, ids)),
-                                        requested=len(ids))]
-            print("Pinned probes %s (from measurement %s) for all further measurements" % (ids, msm_id))
+            self.pinned = sorted(ids)
+            self.sources = [AtlasSource(type="probes", value=",".join(map(str, self.pinned)),
+                                        requested=len(self.pinned))]
+            path = save_probe_ids(out_dir, "pinned", self.pinned)
+            print("Pinned %d probes of measurement %s for all further measurements%s" % (
+                len(self.pinned), msm_id, (" (list in %s)" % path) if path else ""))
         else:
             # last resort: let Atlas reuse the probes of that measurement
             self.sources = [AtlasSource(type="msm", value=msm_id, requested=self.requested)]
@@ -433,11 +468,25 @@ def run_combination(algorithm, location, args, probes, out_dir, timestamp, activ
             created_ids.extend(ids)
             active_ids.update(ids)
             requested = probes.requested
+            kept = []
             for msm_id in ids:
-                print_assigned_probes(msm_id, requested=requested)
-                requested_by_msm[msm_id] = requested
-            probes.pin_from(ids[0], args.timeout, args.poll_interval)
-            return ids[0]
+                scheduled, count, status = print_assigned_probes(
+                    msm_id, requested=requested, pinned=probes.pinned, out_dir=out_dir)
+                if status.lower() in FAILED_STATUSES:
+                    print("WARNING: measurement %s could not run (status: %s), skipping it"
+                          % (msm_id, status))
+                elif args.missing_probes == "skip" and requested and count < requested:
+                    print("Skipping measurement %s (--missing-probes skip)" % msm_id)
+                    stop_measurement(msm_id)
+                else:
+                    kept.append(msm_id)
+                    requested_by_msm[msm_id] = requested
+                    probes.pin_from(msm_id, scheduled, args.timeout, args.poll_interval,
+                                    out_dir=out_dir)
+                    continue
+                created_ids.remove(msm_id)
+                active_ids.discard(msm_id)
+            return kept[0] if kept else None
 
     # all measurements share the caller's sources; when no --prefix is given
     # the $p macro (probe id) is used as prefix via use_macros=True
@@ -470,7 +519,7 @@ def run_combination(algorithm, location, args, probes, out_dir, timestamp, activ
         wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
         df = wait_and_collect(msm_id, args.label, algorithm, location,
                               args.timeout, args.poll_interval)
-        verify_result_probes(df, requested_by_msm.get(msm_id), msm_id)
+        verify_result_probes(df, requested_by_msm.get(msm_id), msm_id, pinned=probes.pinned)
         if df is not None:
             dfs_results.append(df)
         active_ids.discard(msm_id)
@@ -543,9 +592,15 @@ def parse_conf_arg(args):
 
 
 def find_remote_coredns_dir(host, identity=None):
-    """Find the directory and file name of the CoreFile the running coredns
-    uses, from /proc/<pid>/cmdline (+ cwd for a relative path).
-    Returns (dir, file) or None."""
+    """(CoreFile directory, CoreFile name) of the running coredns, or None."""
+    found = find_remote_coredns(host, identity=identity)
+    return (found["dir"], found["file"]) if found else None
+
+
+def find_remote_coredns(host, identity=None):
+    """Find the running coredns and the CoreFile it uses, from
+    /proc/<pid>/cmdline (+ cwd for a relative path).
+    Returns {"pid", "dir", "file"} or None."""
     rc, out, err = ssh_run(host, "for pid in $(pgrep -x coredns); do "
                                  "echo \"PID $pid\"; "
                                  "echo \"CWD $(readlink /proc/$pid/cwd 2>/dev/null || sudo -n readlink /proc/$pid/cwd 2>/dev/null)\"; "
@@ -575,7 +630,7 @@ def find_remote_coredns_dir(host, identity=None):
             print("coredns on %s uses relative config %s, but its working directory is unknown" % (host, conf))
             return None
         conf = os.path.join(proc["cwd"], conf)
-    return os.path.dirname(conf), os.path.basename(conf)
+    return {"pid": proc["pid"], "dir": os.path.dirname(conf), "file": os.path.basename(conf)}
 
 
 def fetch_remote_corefile(host, dest_dir, tag, identity=None):
@@ -630,11 +685,11 @@ def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-pro
     The scripts ask for confirmation, so 'y' is fed on stdin. They are run
     with 'bash <script>', so they do not need to be executable."""
     monitor_dirs = monitor_dirs or list(DEFAULT_MONITOR_DIRS)
-    found = find_remote_coredns_dir(host, identity=identity)
-    if found is None:
+    coredns = find_remote_coredns(host, identity=identity)
+    if coredns is None:
         print("Monitoring on %s: cannot determine the coredns config directory" % host)
         return None
-    conf_dir = found[0]
+    conf_dir = coredns["dir"]
     out_file, pid_file = _monitor_files(label)
 
     if pcap:
@@ -645,7 +700,9 @@ def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-pro
     attempts = []
     path = locate_remote_script(host, script, monitor_dirs, identity=identity)
     if path:
-        attempts.append((path, "coredns -r -i %d -c %s %s -l %s" % (
+        # no -r: coredns does all its work in threads (counted via the
+        # process), and short-lived children would only add noise
+        attempts.append((path, "coredns -i %d -c %s %s -l %s" % (
             interval, shlex.quote(conf_dir), "-p" if pcap else "", shlex.quote(label))))
     else:
         print("Monitoring on %s: %s not found in %s" % (host, script, ", ".join(monitor_dirs)))
@@ -682,6 +739,8 @@ def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-pro
             print("Warning: %s runs on %s (pid %s) but no experiment folder was created yet" % (path, host, pid))
         ssh_run(host, "echo %s > %s" % (pid, pid_file), identity=identity)
         print("Monitoring started on %s with %s (pid %s, folder %s)" % (host, path, pid, exp_dir or "?"))
+        if exp_dir:
+            check_monitored_pids(host, exp_dir, coredns, identity=identity)
         if pcap:
             _, tcpdump_log, _ = ssh_run(host, "cat %s/tcpdump.log 2>/dev/null" % shlex.quote(exp_dir),
                                         identity=identity) if exp_dir else (0, "", "")
@@ -691,6 +750,44 @@ def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-pro
         return pid
     print("Could not start monitoring on %s" % host)
     return None
+
+
+def check_monitored_pids(host, exp_dir, coredns, identity=None):
+    """Verify from the monitor's monitor.log that it monitors the coredns
+    process whose CoreFile was downloaded (and nothing else)."""
+    rc, log, _ = ssh_run(host, "cat %s/monitor.log 2>/dev/null" % shlex.quote(exp_dir), identity=identity)
+    monitored = []
+    for line in log.splitlines():
+        if "WARNING" in line:
+            break   # only the start-up block describes the initial processes
+        if "monitored pids:" in line:
+            monitored = line.split("monitored pids:", 1)[1].split()
+        elif "pid=" in line or "cpu source:" in line or "rx/tx:" in line:
+            print("  monitor: %s" % line.split("] ", 1)[-1].strip())
+    if not monitored:
+        print("WARNING: %s: monitor.log does not list the monitored pids "
+              "(old monitor-process.sh on the host? run git pull there)" % host)
+    elif monitored == [coredns["pid"]]:
+        print("  monitor check OK: it monitors coredns pid %s (%s/%s)" % (
+            coredns["pid"], coredns["dir"], coredns["file"]))
+    elif coredns["pid"] in monitored:
+        print("WARNING: %s: monitor watches pids %s, which includes child processes of "
+              "coredns pid %s" % (host, monitored, coredns["pid"]))
+    else:
+        print("WARNING: %s: monitor watches pids %s, but the coredns using %s/%s is pid %s" % (
+            host, monitored, coredns["dir"], coredns["file"], coredns["pid"]))
+
+
+def report_monitor_warnings(host, label, identity=None):
+    """Print the warnings the monitor logged (pid changes, process ended)."""
+    found = find_remote_coredns_dir(host, identity=identity)
+    if found is None:
+        return
+    rc, out, _ = ssh_run(host, "d=$(ls -dt %s/experiment_%s_* 2>/dev/null | head -1); "
+                               "[ -n \"$d\" ] && grep -h WARNING \"$d/monitor.log\" 2>/dev/null"
+                         % (shlex.quote(found[0]), shlex.quote(label)), identity=identity)
+    for line in out.splitlines():
+        print("  monitor on %s: %s" % (host, line.strip()))
 
 
 def stop_remote_monitor(host, label, identity=None, timeout=15):
@@ -712,6 +809,7 @@ def stop_remote_monitor(host, label, identity=None, timeout=15):
         if out == "dead":
             ssh_run(host, "rm -f %s" % pid_file, identity=identity)
             print("Monitoring stopped on %s" % host)
+            report_monitor_warnings(host, label, identity=identity)
             return True
         time.sleep(1)
     print("Monitoring on %s did not stop within %ds, killing it" % (host, timeout))
@@ -817,6 +915,9 @@ def parse_args():
     parser.add_argument("--probe-location", default="WW", help="WW, region (e.g. South-East) or comma-separated country codes (default: WW)")
     parser.add_argument("--reuse-id", type=int, default=0, help="Reuse probes from this measurement id (default: 0)")
     parser.add_argument("--probes", type=str, default="", help="Comma-separated list of probe ids")
+    parser.add_argument("--missing-probes", choices=["warn", "skip"], default="warn",
+                        help="When Atlas schedules fewer probes than requested: warn and keep the "
+                             "measurement (default), or stop and skip it")
     parser.add_argument("--max-active", type=int, default=MAX_ACTIVE_MEASUREMENTS, help="Max active measurements at a time (default: 20)")
     parser.add_argument("--timeout", type=int, default=7200, help="Max seconds to wait for results per measurement (default: 7200)")
     parser.add_argument("--poll-interval", type=int, default=30, help="Seconds between status/result polls (default: 30)")

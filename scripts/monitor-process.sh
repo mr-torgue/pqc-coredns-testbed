@@ -134,34 +134,78 @@ net_bytes() {
         "/proc/$first_pid/net/dev" 2>/dev/null || echo 0 0
 }
 
-collect_target_pids() {
-    local pids
+uses_config_dir() {
+    # "$CONFIG_DIR/" so that /x/conf does not also match /x/conf2/CoreFile
+    tr "\0" " " < "/proc/$1/cmdline" 2>/dev/null | grep -Fq -- "${CONFIG_DIR%/}/"
+}
+
+# the matching main process(es); with -c only those started with that
+# config directory, not any other process with the same name
+collect_roots() {
+    local pids p filtered=""
     pids=$(find_roots)
+    if [ -n "$pids" ] && [ -n "$CONFIG_DIR" ]; then
+        for p in $pids; do
+            uses_config_dir "$p" && filtered="$filtered $p"
+        done
+        pids=${filtered# }
+    fi
+    echo $pids
+}
+
+# roots plus (with -r) their sub-processes
+collect_target_pids() {
+    local pids=$1
     [ -n "$pids" ] || { echo ""; return; }
     [ "$RECURSE" = true ] && pids="$(expand "$pids")"
-    echo "$pids"
+    echo $pids
 }
 
 TABLE=$(proc_table)
-PIDS=$(collect_target_pids)
-[ -n "$PIDS" ] || { echo "Error: no process matches '$TARGET'." >&2; exit 1; }
+ROOTS=$(collect_roots)
+PIDS=$(collect_target_pids "$ROOTS")
+[ -n "$PIDS" ] || { echo "Error: no process matches '$TARGET'$([ -n "$CONFIG_DIR" ] && echo " with configuration directory $CONFIG_DIR")." >&2; exit 1; }
 
 if [ -n "$CONFIG_DIR" ]; then
-    ok=""
-    for p in $PIDS; do
-        if tr "\0" " " < "/proc/$p/cmdline" 2>/dev/null | grep -Fq -- "$CONFIG_DIR"; then
-            ok=1; break
-        fi
-    done
-    [ -n "$ok" ] || { echo "Error: '$TARGET' is not using configuration directory: $CONFIG_DIR" >&2; exit 1; }
+    # (collect_target_pids already only kept processes using CONFIG_DIR)
+    :
 fi
 
+# one line per monitored process: pid, ppid, start time, threads, command
+describe_pids() {
+    local p
+    for p in $1; do
+        [ -d "/proc/$p" ] || { echo "pid=$p (already exited)"; continue; }
+        printf 'pid=%s ppid=%s started=%s threads=%s cmd=%s\n' "$p" \
+            "$(awk '/^PPid:/{print $2}' /proc/$p/status 2>/dev/null)" \
+            "$(ps -o lstart= -p "$p" 2>/dev/null | sed 's/  */ /g')" \
+            "$(awk '/^Threads:/{print $2}' /proc/$p/status 2>/dev/null)" \
+            "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)"
+    done
+}
+
+# which CPU source cpu_ns will use (for the log)
+cpu_source() {
+    local p f
+    for p in $1; do
+        for f in /proc/"$p"/task/*/schedstat; do
+            [ -r "$f" ] || { echo "clock ticks (utime+stime, 1/${HZ}s resolution)"; return; }
+        done
+    done
+    echo "schedstat (ns, summed over all threads)"
+}
+
+prev_roots=$ROOTS
 prev_cpu=$(cpu_ns "$PIDS")
 prev_t=$(now_ns)
 read -r prev_rx prev_tx <<< "$(net_bytes "$PIDS")"
 
 echo "Monitoring '$TARGET' every ${INTERVAL}s$([ "$RECURSE" = true ] && echo ', incl. sub-processes'); Ctrl+C to stop."
-printf "%-8s %6s %10s %12s %12s\n" TIME CPU% RSS "RX/s" "TX/s"
+echo "Monitored processes:"
+describe_pids "$PIDS" | sed 's/^/  /'
+echo "CPU source: $(cpu_source "$PIDS")"
+echo "RX/TX: all non-loopback interfaces of the network namespace of pid ${PIDS%% *} (not per process)"
+printf "%-8s %6s %10s %12s %12s  %s\n" TIME CPU% RSS "RX/s" "TX/s" PIDS
 
 BGPIDS=()
 if [ -n "$CONFIG_DIR" ]; then
@@ -177,10 +221,16 @@ if [ -n "$CONFIG_DIR" ]; then
     echo "Experiment folder: $PWD"
 
     OUT="$PWD/proc.log"
-    printf "%-8s %6s %10s %12s %12s\n" TIME CPU% RSS "RX/s" "TX/s" >> "$OUT"
+    printf "%-8s %6s %10s %12s %12s  %s\n" TIME CPU% RSS "RX/s" "TX/s" PIDS >> "$OUT"
 
     log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> monitor.log; }
     log "monitoring target '$TARGET' (interval ${INTERVAL}s$([ "$RECURSE" = true ] && echo ", sub-processes included"))"
+    log "config dir: $CONFIG_DIR (only processes started with it are monitored)"
+    log "monitored pids: $(echo $PIDS)"
+    log "main pids: $(echo $ROOTS)"
+    describe_pids "$PIDS" | while read -r l; do log "  $l"; done
+    log "cpu source: $(cpu_source "$PIDS")"
+    log "rx/tx: all non-loopback interfaces of the network namespace of pid ${PIDS%% *} (host-wide unless coredns runs in its own namespace)"
 
     cleanup() {
         trap - EXIT INT TERM
@@ -230,10 +280,37 @@ while [ "$COUNT" -eq 0 ] || [ "$n" -lt "$COUNT" ]; do
     while [ "$k" -gt 0 ]; do sleep 1; k=$((k - 1)); done
 
     TABLE=$(proc_table)
-    PIDS=$(collect_target_pids)
-    if [ -z "$PIDS" ]; then
-        [ -n "$CONFIG_DIR" ] || echo "$(date +%T)  process ended."
-        exit 0
+    ROOTS=$(collect_roots)
+    PIDS=$(collect_target_pids "$ROOTS")
+    if [ -z "$ROOTS" ]; then
+        if [ -z "$CONFIG_DIR" ]; then
+            echo "$(date +%T)  process ended."
+            exit 0
+        fi
+        # e.g. a restart by systemd: keep waiting for it to come back
+        if [ -n "$prev_roots" ]; then
+            log "WARNING: monitored process(es) $(echo $prev_roots) ended; waiting for '$TARGET' with $CONFIG_DIR to come back"
+            echo "WARNING: monitored process(es) ended, waiting..." >&2
+        fi
+        prev_roots=""
+        n=$((n + 1))
+        continue
+    fi
+
+    if [ "$ROOTS" != "$prev_roots" ]; then
+        # e.g. coredns restarted: the counters belong to another process now,
+        # so a delta would be meaningless; restart the baseline. (Only the main
+        # processes count: with -r short-lived children come and go.)
+        msg="main pid(s) changed: ${prev_roots:-none} -> $(echo $ROOTS); sample skipped"
+        if [ -n "$CONFIG_DIR" ]; then
+            log "WARNING: $msg"
+            describe_pids "$PIDS" | while read -r l; do log "  $l"; done
+        fi
+        echo "WARNING: $msg" >&2
+        prev_roots=$ROOTS prev_cpu=$(cpu_ns "$PIDS") prev_t=$(now_ns)
+        read -r prev_rx prev_tx <<< "$(net_bytes "$PIDS")"
+        n=$((n + 1))
+        continue
     fi
 
     cpu=$(cpu_ns "$PIDS")
@@ -249,6 +326,7 @@ while [ "$COUNT" -eq 0 ] || [ "$n" -lt "$COUNT" ]; do
         'BEGIN { s = dt / 1e9; if (s <= 0) s = 1; if (dc < 0) dc = 0
                  printf "%-8s %6.2f%% %8.2fMB %10.2fkB/s %10.2fkB/s",
                  t, dc * 100 / (dt > 0 ? dt : 1e9), m / 1024, rx / s / 1024, tx / s / 1024 }')
+    line="$line  $(echo $PIDS | tr ' ' ',')"
 
     if [ -n "$CONFIG_DIR" ]; then
         echo "$line" >> "$OUT"
