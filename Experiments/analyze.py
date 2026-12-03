@@ -85,38 +85,83 @@ def find_csv_and_calculate_stats(directory):
     
     return {"avg_query_time": avg, "std_dev_query_time": std_dev}
 
+def parse_proc_log(directory):
+    """Parse a per-process proc.log (monitor-process.sh) in the 'Res' subdirectory.
+
+    Lines look like:  14:00:01   0.5%   12.3MB    100kB/s     50kB/s
+    (TIME CPU% RSS RX/s TX/s), sampled every --monitor-interval seconds (1s by
+    default) — much finer granularity than sar. Downloaded copies carry a
+    suffix (e.g. proc.log.resolver), hence the glob."""
+    res_dir = os.path.join(directory, "Res")
+    proc_files = glob.glob(os.path.join(res_dir, "proc.log*"))
+    if not proc_files:
+        return None
+    cpu_values, mem_values, net = [], [], None
+    with open(proc_files[0], 'r') as file:
+        for line in file:
+            parts = line.split()
+            if len(parts) < 5 or parts[0] == "TIME":
+                continue
+            try:
+                cpu_values.append(float(parts[1].rstrip('%')))
+                mem_values.append(float(parts[2].rstrip('MB')))
+                net = (float(parts[3].replace('kB/s', '')), float(parts[4].replace('kB/s', '')))
+            except ValueError:
+                continue
+    if not cpu_values:
+        return None
+    return {"cpu_values": cpu_values, "mem_values_rss_mb": mem_values, "net_rx_tx": net}
+
+
 def parse_cpu_log(directory):
-    """Parse the CPU log file in the 'Res' subdirectory and extract all CPU usage values."""
+    """Parse CPU usage from the 'Res' subdirectory.
+
+    Prefers the per-process proc.log (monitor-process.sh); falls back to the
+    sar cpu log. CPU% is computed as 100 - %idle (sar's %user column is ~0 for
+    a mostly idle resolver, which made everything look like 0.0%)."""
     res_dir = os.path.join(directory, "Res")
     if not os.path.exists(res_dir):
         print(f"Error: 'Res' subdirectory not found in {directory}.")
         return None
-    
-    cpu_files = glob.glob(os.path.join(res_dir, "cpu*.log"))
-    
+
+    proc = parse_proc_log(directory)
+    if proc is not None:
+        cpu_values = proc["cpu_values"]
+        overall_avg = statistics.mean(cpu_values)
+        sorted_values = sorted(cpu_values, reverse=True)
+        top5_avg = statistics.mean(sorted_values[:5]) if len(sorted_values) >= 5 else overall_avg
+        return {
+            "avg_cpu_usage": round(overall_avg, 2),
+            "top5_avg_cpu_usage": round(top5_avg, 2),
+            "cpu_values": cpu_values,
+            "source": "proc.log (per-process)"
+        }
+
+    cpu_files = glob.glob(os.path.join(res_dir, "cpu*.log*"))
+
     if len(cpu_files) != 1:
         print(f"Error: Expected exactly one CPU log file in {res_dir}, found {len(cpu_files)}.")
         return None
-    
+
     cpu_file = cpu_files[0]
-    
+
     try:
         with open(cpu_file, 'r') as file:
             cpu_values = []
             for line in file:
+                parts = line.split()
+                if len(parts) < 8:
+                    continue
                 if line.startswith("Average:"):
-                    parts = line.split()
-                    if len(parts) >= 8:
-                        avg_cpu = float(parts[2])
+                    avg_cpu = 100.0 - float(parts[-1])  # 100 - %idle
+                elif parts[-1] == "%idle":
+                    continue  # header line
                 else:
-                    # Extract all CPU usage values (e.g., %us)
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        try:
-                            cpu_values.append(float(parts[2]))
-                        except ValueError as e:
-                            print("cannot parse %s, error %s" % (parts[2], e))
-                            continue
+                    try:
+                        cpu_values.append(100.0 - float(parts[-1]))  # 100 - %idle
+                    except ValueError as e:
+                        print("cannot parse %s, error %s" % (parts[-1], e))
+                        continue
 
             if not cpu_values:
                 print(f"Error: No CPU values found in {cpu_file}.")
@@ -132,12 +177,13 @@ def parse_cpu_log(directory):
             return {
                 "avg_cpu_usage": round(overall_avg, 2),
                 "top5_avg_cpu_usage": round(top5_avg, 2),
-                "cpu_values": cpu_values
+                "cpu_values": cpu_values,
+                "source": "sar (100-%idle)"
             }
     except Exception as e:
         print(f"Error reading CPU log file {cpu_file}: {e}")
         return None
-    
+
     print(f"Error: Could not parse CPU log file {cpu_file}.")
     return None
 
@@ -148,7 +194,7 @@ def parse_mem_log(directory):
         print(f"Error: 'Res' subdirectory not found in {directory}.")
         return None
     
-    mem_files = glob.glob(os.path.join(res_dir, "mem*.log"))
+    mem_files = glob.glob(os.path.join(res_dir, "mem*.log*"))
     
     if len(mem_files) != 1:
         print(f"Error: Expected exactly one memory log file in {res_dir}, found {len(mem_files)}.")
@@ -197,13 +243,21 @@ def parse_mem_log(directory):
     return None
 
 def parse_net_log(directory):
-    """Parse the network log file in the 'Res' subdirectory and extract rx/tx (kBps)."""
+    """Parse rx/tx (kBps) from the 'Res' subdirectory.
+
+    Prefers the per-process proc.log (monitor-process.sh, RX/s and TX/s
+    columns); falls back to the sar net log."""
     res_dir = os.path.join(directory, "Res")
     if not os.path.exists(res_dir):
         print(f"Error: 'Res' subdirectory not found in {directory}.")
         return None
-    
-    net_files = glob.glob(os.path.join(res_dir, "net*.log"))
+
+    proc = parse_proc_log(directory)
+    if proc is not None and proc.get("net_rx_tx") is not None:
+        rx, tx = proc["net_rx_tx"]
+        return f"{rx}/{tx}"
+
+    net_files = glob.glob(os.path.join(res_dir, "net*.log*"))
     
     if len(net_files) != 1:
         print(f"Error: Expected exactly one network log file in {res_dir}, found {len(net_files)}.")
@@ -236,11 +290,11 @@ def parse_coredns_log(directory):
         print(f"Error: 'Res' subdirectory not found in {directory}.")
         return None
     
-    coredns_file = os.path.join(res_dir, "coredns.txt")
-    
-    if not os.path.exists(coredns_file):
+    coredns_files = glob.glob(os.path.join(res_dir, "coredns.txt*"))
+    if not coredns_files:
         print(f"Error: 'coredns.txt' file not found in {res_dir}.")
         return None
+    coredns_file = coredns_files[0]
     
     coredns_stats = analyse_logs(coredns_file)
     if coredns_stats:
