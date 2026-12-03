@@ -13,6 +13,7 @@ import time
 import base64
 import dns.message
 import pandas as pd
+from dotenv import load_dotenv
 
 from ripe.atlas.cousteau import (
   AtlasLatestRequest,
@@ -20,6 +21,9 @@ from ripe.atlas.cousteau import (
   AtlasResultsRequest,
   Measurement
 )
+
+load_dotenv()
+ATLAS_API_KEY = os.getenv("ATLAS_API_KEY")
 
 # Status names reported by the Atlas API for a measurement that will not
 # produce any more results.
@@ -81,8 +85,11 @@ def parse_dns_message(encoded_msg):
 '''
 GET /api/v2/measurements/{msm_id}/ and return the measurement dict (or None)
 '''
-def get_measurement(msm_id):
-    request = AtlasRequest(**{"url_path": "/api/v2/measurements/%d/" % int(msm_id)})
+def get_measurement(msm_id, key=None):
+    # send the API key so the full measurement object (incl. probes and
+    # probes_count) is returned; without a key those fields may be missing
+    request = AtlasRequest(**{"url_path": "/api/v2/measurements/%d/" % int(msm_id),
+                              "key": key or ATLAS_API_KEY})
     (is_success, response) = request.get()
     if is_success and isinstance(response, dict):
         return response

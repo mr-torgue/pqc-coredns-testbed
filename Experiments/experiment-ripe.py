@@ -144,9 +144,13 @@ def print_assigned_probes(msm_id, requested=None, timeout=30, poll_interval=5):
     probes_count is set as soon as the measurement is created; the concrete
     probe id list is populated asynchronously, so only wait briefly for it."""
     deadline = time.time() + timeout
-    ids, count = [], 0
+    ids, count, fetched = [], 0, False
     while time.time() < deadline:
-        measurement = get_measurement(msm_id) or {}
+        measurement = get_measurement(msm_id)
+        if measurement is None:
+            time.sleep(poll_interval)
+            continue
+        fetched = True
         ids = [p if isinstance(p, int) else p.get("id") for p in measurement.get("probes", [])]
         count = int(measurement.get("probes_count") or 0) or len(ids)
         if ids and (requested is None or count >= requested):
@@ -154,7 +158,7 @@ def print_assigned_probes(msm_id, requested=None, timeout=30, poll_interval=5):
         time.sleep(poll_interval)
     print("Measurement %s selected %d probes (requested %s): %s" % (
         msm_id, count, requested, ids if ids else "id list still pending"))
-    if requested is not None and count < requested:
+    if fetched and requested is not None and count < requested:
         raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
                            % (msm_id, count, requested))
     return ids
@@ -250,19 +254,24 @@ class TestQueryFailed(Exception):
     """Raised when the cache warm-up test query fails; aborts the experiment."""
 
 
-def send_test_query(resolver, domain, port=53):
+def send_test_query(resolver, domain, port=53, tries=5, retry_delay=2):
     """Send a plain DNS query (outside of RIPE) so the zone is cached.
-    Returns True on success, False on failure."""
-    try:
-        custom_resolver = dns.resolver.Resolver()
-        custom_resolver.nameservers = [resolver]
-        custom_resolver.port = port
-        custom_resolver.resolve(domain, 'A')
-        print("Test query for %s via %s:%d succeeded" % (domain, resolver, port))
-        return True
-    except Exception as e:
-        print("Test query for %s via %s:%d failed: %s" % (domain, resolver, port, e))
-        return False
+    Retries up to `tries` times. Returns True on success, False on failure."""
+    custom_resolver = dns.resolver.Resolver()
+    custom_resolver.nameservers = [resolver]
+    custom_resolver.port = port
+    for attempt in range(1, tries + 1):
+        try:
+            custom_resolver.resolve(domain, 'A')
+            print("Test query for %s via %s:%d succeeded (attempt %d/%d)" % (
+                domain, resolver, port, attempt, tries))
+            return True
+        except Exception as e:
+            print("Test query for %s via %s:%d failed (attempt %d/%d): %s" % (
+                domain, resolver, port, attempt, tries, e))
+            if attempt < tries:
+                time.sleep(retry_delay)
+    return False
 
 
 def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval):
