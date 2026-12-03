@@ -1,6 +1,8 @@
 #!/bin/bash
 
-# Signs the zone for 2 years (TO DO: add a flag to the CLI)
+# Signs the zone for 2 years (TO DO: add a flag to the CLI).
+# Signature validity is set with -e (end time). Note: -T only sets the TTL of the
+# DNSKEY records; without -e, dnssec-signzone signs for its default of 30 days.
 
 usage() {
     echo "Usage: $0 -z/--zonefile <filename> [-d/--ds <filename>] [-f/--fqdn <domain>]"
@@ -36,9 +38,9 @@ echo "$DSSET_COUNT dssets added"
 
 # Only use -o if origin is set through the domain variable 
 if [ -n "$DOMAIN" ]; then
-    sudo dnssec-signzone -o ${DOMAIN} -N INCREMENT -T 63113904 -t -K . -S "$ZONEFILE"
+    sudo dnssec-signzone -o ${DOMAIN} -N INCREMENT -e +63113904 -t -K . -S "$ZONEFILE"
 else
-    sudo dnssec-signzone -N INCREMENT -T 63113904 -t -K . -S "$ZONEFILE"
+    sudo dnssec-signzone -N INCREMENT -e +63113904 -t -K . -S "$ZONEFILE"
 fi
 
 # remove .tmp and remove tmp zonefile

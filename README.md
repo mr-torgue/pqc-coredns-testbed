@@ -99,7 +99,7 @@ To generate a zone, we first need to generate keys and then sign the zone.
 Assuming that OQS-BIND is installed this works as follows:
 ```
 sudo dnssec-keygen -a P256_FALCON512 -n ZONE .
-sudo dnssec-signzone -o . -N INCREMENT -t -K . -S db.root
+sudo dnssec-signzone -o . -N INCREMENT -e +63113904 -t -K . -S db.root
 ```
 
 > [!NOTE]
