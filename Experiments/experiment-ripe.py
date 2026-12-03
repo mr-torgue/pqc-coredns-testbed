@@ -103,6 +103,7 @@ def build_query_name(domain, prefix="", algorithm="", location="", iteration=Non
       per-probe query names
     - iteration appends a consecutive number to the prefix: test -> test3
     - the [algorithm]-[location] middle part is omitted if both are empty
+    - convert to lower and replace _ with -
     """
     label = prefix
     if not label:
@@ -116,7 +117,7 @@ def build_query_name(domain, prefix="", algorithm="", location="", iteration=Non
     labels = [part for part in [label, middle] if part]
     if not labels:
         return domain
-    return "%s.%s" % (".".join(labels), domain)
+    return ("%s.%s" % (".".join(labels), domain)).replace("_", "-").lower()
 
 
 def uses_macros(query_name):
@@ -409,33 +410,34 @@ def run_combination(algorithm, location, args, probes, out_dir, timestamp, activ
         warmup = build_query_name(args.domain, prefix="test", algorithm=algorithm,
                                   location=location)
         if not send_test_query(args.resolver, warmup, port=args.port):
-            raise TestQueryFailed("test query for %s failed" % warmup)
-        start_time = stop_time = None
-        if duration is not None:
-            # computed right before creation (after waiting for a slot and
-            # the warm-up query) and slightly in the future, as Atlas rejects
-            # start times in the past.
-            # NOTE: cousteau converts times with calendar.timegm(), i.e. as
-            # UTC, so pass naive UTC datetimes
-            start_aware = datetime.now(timezone.utc) + timedelta(seconds=args.start_delay)
-            stop_aware = start_aware + timedelta(seconds=duration)
-            print("Recurring measurement window: start=%s stop=%s (local: %s -> %s)" % (
-                start_aware.isoformat(), stop_aware.isoformat(),
-                start_aware.astimezone().isoformat(), stop_aware.astimezone().isoformat()))
-            start_time = start_aware.replace(tzinfo=None)
-            stop_time = stop_aware.replace(tzinfo=None)
-        ids = create_measurement([definition], probes.sources, is_oneoff=is_oneoff,
-                                 start_time=start_time, stop_time=stop_time)
-        if ids is None:
-            raise MeasurementCreationFailed("could not create measurement for %s" % domain)
-        created_ids.extend(ids)
-        active_ids.update(ids)
-        requested = probes.requested
-        for msm_id in ids:
-            print_assigned_probes(msm_id, requested=requested)
-            requested_by_msm[msm_id] = requested
-        probes.pin_from(ids[0], args.timeout, args.poll_interval)
-        return ids[0]
+            print("test query for %s failed. Skipping..." % warmup)
+        else:
+            start_time = stop_time = None
+            if duration is not None:
+                # computed right before creation (after waiting for a slot and
+                # the warm-up query) and slightly in the future, as Atlas rejects
+                # start times in the past.
+                # NOTE: cousteau converts times with calendar.timegm(), i.e. as
+                # UTC, so pass naive UTC datetimes
+                start_aware = datetime.now(timezone.utc) + timedelta(seconds=args.start_delay)
+                stop_aware = start_aware + timedelta(seconds=duration)
+                print("Recurring measurement window: start=%s stop=%s (local: %s -> %s)" % (
+                    start_aware.isoformat(), stop_aware.isoformat(),
+                    start_aware.astimezone().isoformat(), stop_aware.astimezone().isoformat()))
+                start_time = start_aware.replace(tzinfo=None)
+                stop_time = stop_aware.replace(tzinfo=None)
+            ids = create_measurement([definition], probes.sources, is_oneoff=is_oneoff,
+                                    start_time=start_time, stop_time=stop_time)
+            if ids is None:
+                raise MeasurementCreationFailed("could not create measurement for %s" % domain)
+            created_ids.extend(ids)
+            active_ids.update(ids)
+            requested = probes.requested
+            for msm_id in ids:
+                print_assigned_probes(msm_id, requested=requested)
+                requested_by_msm[msm_id] = requested
+            probes.pin_from(ids[0], args.timeout, args.poll_interval)
+            return ids[0]
 
     # all measurements share the caller's sources; when no --prefix is given
     # the $p macro (probe id) is used as prefix via use_macros=True
