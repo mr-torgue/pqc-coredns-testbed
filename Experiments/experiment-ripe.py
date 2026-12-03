@@ -10,7 +10,6 @@ Measurement modes:
   one-off   (--mode oneoff):   one measurement per iteration i, querying
               [prefix][i].[algorithm]-[location].[domain]. --wait waits for
               each measurement before starting the next (default: False),
-              --per-probe creates one measurement per probe.
   recurring (--mode recurring): a single measurement with --repeats repeats;
               start/end are calculated from --interval (default: 120s) and
               --repeat-spread (default: same as interval).
@@ -38,7 +37,6 @@ import os
 import re
 import json
 import time
-import random
 import argparse
 import subprocess
 from datetime import datetime, timedelta
@@ -56,7 +54,6 @@ from ripe.atlas.cousteau import (
 )
 
 from get_ripe_results import (
-  get_measurement,
   get_assigned_probe_count,
   is_measurement_finished,
   wait_for_measurement_finished,
@@ -91,8 +88,8 @@ def build_query_name(domain, prefix="", algorithm="", location="", iteration=Non
     """Build [prefix][iteration].[algorithm]-[location].[domain].
 
     - prefix defaults to the $p macro (probe id, needs use_macros=True on the
-      measurement) when not given and use_probe_macro is set, or to the
-      concrete probe id in per-probe mode
+      measurement) when not given; probe_id is only used for explicit
+      per-probe query names
     - iteration appends a consecutive number to the prefix: test -> test3
     - the [algorithm]-[location] middle part is omitted if both are empty
     """
@@ -146,59 +143,6 @@ def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=
         print("Using %d random probes from country %s" % (requested, c))
         sources.append(AtlasSource(type="country", value=c, requested=requested, tags=tags))
     return sources
-
-
-def probe_tag_slugs(probe):
-    """Normalize a probe's tags to a set of lowercase slugs.
-
-    The Atlas API returns tags as [{'name': 'Home', 'slug': 'home'}, ...];
-    accept plain strings as well.
-    """
-    slugs = set()
-    for t in probe.get("tags", []) or []:
-        if isinstance(t, dict):
-            slug = t.get("slug") or t.get("name")
-            if slug:
-                slugs.add(str(slug).lower())
-        elif t:
-            slugs.add(str(t).lower())
-    return slugs
-
-
-def select_random_probe_ids(nr_probes, probe_location="WW", tags=None):
-    """Select concrete probe ids (needed for --per-probe and probe-id prefixes)
-    by querying the Atlas probe list and sampling from the matching probes."""
-    tags = tags or DEFAULT_PROBE_TAGS
-    params = {"is_public": True, "page_size": 1000}
-    if probe_location not in ("WW",) and probe_location not in KNOWN_AREAS:
-        countries = [c.strip() for c in probe_location.split(",") if c.strip()]
-        if len(countries) == 1:
-            params["country"] = countries[0]
-    url_path = "/api/v2/probes/"
-    request = AtlasRequest(**{"url_path": url_path})
-    (is_success, response) = request.get(**params)
-    if not is_success:
-        raise RuntimeError("Could not fetch probe list: %s" % (response,))
-    candidates = response.get("results", [])
-    include = {str(t).lower() for t in tags.get("include", [])}
-    exclude = {str(t).lower() for t in tags.get("exclude", [])}
-    if probe_location not in ("WW",) and probe_location not in KNOWN_AREAS:
-        countries = {c.strip() for c in probe_location.split(",") if c.strip()}
-        candidates = [p for p in candidates if p.get("country_code") in countries]
-
-    def matches(p):
-        ptags = probe_tag_slugs(p)
-        if not include.issubset(ptags):
-            return False
-        if exclude & ptags:
-            return False
-        return True
-
-    candidates = [p for p in candidates if matches(p)]
-    if len(candidates) < nr_probes:
-        raise RuntimeError("Only %d probes match the filter, need %d" % (len(candidates), nr_probes))
-    selected = random.sample(candidates, nr_probes)
-    return [p["id"] for p in selected]
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +220,7 @@ def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval)
                             timeout=timeout, poll_interval=poll_interval)
 
 
-def run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids):
+def run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids):
     """Run all measurements for one algorithm x location combination.
 
     `sources` are built once by the caller (build_sources) and reused for
@@ -313,38 +257,32 @@ def run_combination(algorithm, location, args, sources, probe_ids, out_dir, time
         active_ids.update(ids)
         return ids[0]
 
-    # one measurement per probe when --per-probe is set (needs concrete probe
-    # ids); otherwise all measurements share the caller's sources and use the
-    # $p macro as prefix when no --prefix is given
-    groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
-    for group in groups:
-        group_sources = build_sources(1, probes=group) if group else sources
-        probe_id = group[0] if group else None
-        use_probe_macro = group is None and not args.prefix
-        if args.mode == "recurring":
-            # a single measurement whose start/end are calculated from the repeats
-            start_time = datetime.now()
-            stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
-            spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+    # all measurements share the caller's sources; when no --prefix is given
+    # the $p macro (probe id) is used as prefix via use_macros=True
+    use_probe_macro = not args.prefix
+    if args.mode == "recurring":
+        # a single measurement whose start/end are calculated from the repeats
+        start_time = datetime.now()
+        stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
+        spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+        domain = build_query_name(args.domain, prefix=args.prefix,
+                                  algorithm=algorithm, location=location,
+                                  use_probe_macro=use_probe_macro)
+        launch(domain, sources, is_oneoff=False,
+               start_time=start_time, stop_time=stop_time,
+               interval=args.interval, spread=spread)
+    else:
+        # one-off mode: one measurement per iteration (consecutive naming,
+        # test1..testN)
+        for i in range(1, args.iterations + 1):
             domain = build_query_name(args.domain, prefix=args.prefix,
                                       algorithm=algorithm, location=location,
-                                      probe_id=probe_id, use_probe_macro=use_probe_macro)
-            launch(domain, group_sources, is_oneoff=False,
-                   start_time=start_time, stop_time=stop_time,
-                   interval=args.interval, spread=spread)
-        else:
-            # one-off mode: one measurement per iteration (consecutive naming,
-            # test1..testN)
-            for i in range(1, args.iterations + 1):
-                domain = build_query_name(args.domain, prefix=args.prefix,
-                                          algorithm=algorithm, location=location,
-                                          iteration=i, probe_id=probe_id,
-                                          use_probe_macro=use_probe_macro)
-                msm_id = launch(domain, group_sources, is_oneoff=True)
-                if msm_id is not None and args.wait:
-                    wait_for_measurement_finished(msm_id, timeout=args.timeout,
-                                                  poll_interval=args.poll_interval)
-                    active_ids.discard(msm_id)
+                                      iteration=i, use_probe_macro=use_probe_macro)
+            msm_id = launch(domain, sources, is_oneoff=True)
+            if msm_id is not None and args.wait:
+                wait_for_measurement_finished(msm_id, timeout=args.timeout,
+                                              poll_interval=args.poll_interval)
+                active_ids.discard(msm_id)
 
     # wait for everything of this combination, then collect the results once
     dfs_results = []
@@ -505,7 +443,7 @@ def build_description(args, resolver_corefile=None, ns_corefile=None):
         "Nr probes: %d" % args.nr_probes,
     ]
     if args.mode == "oneoff":
-        lines.append("Iterations: %d (wait=%s, per-probe=%s)" % (args.iterations, args.wait, args.per_probe))
+        lines.append("Iterations: %d (wait=%s)" % (args.iterations, args.wait))
     else:
         lines.append("Repeats: %d, interval: %ds, spread: %ds" % (
             args.repeats, args.interval, args.repeat_spread or args.interval))
@@ -554,7 +492,6 @@ def parse_args():
     parser.add_argument("--mode", choices=["oneoff", "recurring"], default="oneoff", help="Measurement mode (default: oneoff)")
     parser.add_argument("--iterations", type=int, default=10, help="oneoff: nr of consecutive measurements (default: 10)")
     parser.add_argument("--wait", action="store_true", help="Wait for a measurement to finish before starting the next (default: False)")
-    parser.add_argument("--per-probe", action="store_true", help="Create one measurement per probe (default: False)")
     parser.add_argument("--repeats", type=int, default=1, help="recurring: nr of repeats, end = start + interval*repeats (default: 1)")
     parser.add_argument("--interval", type=int, default=120, help="recurring: interval in seconds (default: 120)")
     parser.add_argument("--repeat-spread", type=int, default=None, help="recurring: spread in seconds (default: same as interval)")
@@ -605,7 +542,7 @@ def main():
     print(f"  Prefix:       {args.prefix or '$p (probe-id macro)'}")
     print(f"  Mode:         {args.mode}")
     if args.mode == "oneoff":
-        print(f"  Iterations:   {args.iterations} (wait={args.wait}, per-probe={args.per_probe})")
+        print(f"  Iterations:   {args.iterations} (wait={args.wait})")
     else:
         print(f"  Repeats:      {args.repeats}, interval={args.interval}s, spread={args.repeat_spread}s")
     print(f"  Nr probes:    {args.nr_probes} (location filter: {args.probe_location})")
@@ -632,24 +569,6 @@ def main():
     sources = build_sources(args.nr_probes, probe_location=args.probe_location,
                             reuse_id=args.reuse_id, probes=args.probe_list)
     print("Probe sources: %s" % ([s.kwargs for s in sources],))
-
-    # concrete probe ids are only needed for --per-probe (probe-id prefixes)
-    probe_ids = []
-    if args.per_probe:
-        if args.probe_list:
-            probe_ids = args.probe_list
-        elif args.reuse_id > 0:
-            measurement = get_measurement(args.reuse_id)
-            probe_ids = [p if isinstance(p, int) else p.get("id") for p in (measurement or {}).get("probes", [])]
-            probe_ids = [p for p in probe_ids if p]
-            if len(probe_ids) > args.nr_probes:
-                probe_ids = probe_ids[:args.nr_probes]
-        else:
-            try:
-                probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
-            except RuntimeError as e:
-                print("Warning: %s; falling back to shared probe sources" % (e,))
-        print("Selected probe ids: %s" % (probe_ids,))
 
     # fetch CoreFiles from resolver / nameserver
     resolver_corefile = None
@@ -689,7 +608,7 @@ def main():
             time.sleep(args.spread)
         print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
             index + 1, len(combinations), algorithm or "none", location or "none"))
-        ids = run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids)
+        ids = run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids)
         all_ids.extend(ids)
         metadata["measurements"].extend(ids)
         (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
