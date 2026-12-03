@@ -98,6 +98,27 @@ cpu_ticks() {
         { t += $3 * ($1 in w) } END { print t + 0 }' <<< "$TABLE"
 }
 
+# CPU time in nanoseconds. Prefers /proc/<pid>/task/*/schedstat (ns
+# resolution, summed over all threads: coredns is multi-threaded); falls
+# back to utime+stime clock ticks (10ms resolution = 1% steps per 1s sample).
+cpu_ns() {
+    local p f v t=0 ok=true
+    for p in $1; do
+        for f in /proc/"$p"/task/*/schedstat; do
+            [ -r "$f" ] || { ok=false; break 2; }
+            read -r v _ < "$f" 2>/dev/null || continue
+            t=$(( t + v ))
+        done
+    done
+    if [ "$ok" = true ] && [ "$t" -gt 0 ]; then
+        echo "$t"
+    else
+        echo $(( $(cpu_ticks "$1") * 1000000000 / HZ ))
+    fi
+}
+
+now_ns() { date +%s%N; }
+
 rss_kb() {
     local p v t=0
     for p in $1; do
@@ -135,7 +156,8 @@ if [ -n "$CONFIG_DIR" ]; then
     [ -n "$ok" ] || { echo "Error: '$TARGET' is not using configuration directory: $CONFIG_DIR" >&2; exit 1; }
 fi
 
-prev_cpu=$(cpu_ticks "$PIDS")
+prev_cpu=$(cpu_ns "$PIDS")
+prev_t=$(now_ns)
 read -r prev_rx prev_tx <<< "$(net_bytes "$PIDS")"
 
 echo "Monitoring '$TARGET' every ${INTERVAL}s$([ "$RECURSE" = true ] && echo ', incl. sub-processes'); Ctrl+C to stop."
@@ -214,14 +236,19 @@ while [ "$COUNT" -eq 0 ] || [ "$n" -lt "$COUNT" ]; do
         exit 0
     fi
 
-    cpu=$(cpu_ticks "$PIDS")
+    cpu=$(cpu_ns "$PIDS")
+    now=$(now_ns)
     mem=$(rss_kb "$PIDS")
     read -r rx tx <<< "$(net_bytes "$PIDS")"
 
-    line=$(awk -v t="$(date +%T)" -v dc=$((cpu - prev_cpu)) -v hz="$HZ" -v s="$INTERVAL" \
+    # rates are divided by the measured elapsed time (the loop itself takes
+    # some time, so a sample is slightly longer than INTERVAL); a negative
+    # cpu delta (a thread exited) is clamped to 0
+    line=$(awk -v t="$(date +%T)" -v dc=$((cpu - prev_cpu)) -v dt=$((now - prev_t)) \
         -v m="$mem" -v rx=$((rx - prev_rx)) -v tx=$((tx - prev_tx)) \
-        'BEGIN { printf "%-8s %5.2f%% %8.2fMB %8.1fkB/s %8.1fkB/s",
-                 t, dc * 100 / (hz * s), m / 1024, rx / s / 1024, tx / s / 1024 }')
+        'BEGIN { s = dt / 1e9; if (s <= 0) s = 1; if (dc < 0) dc = 0
+                 printf "%-8s %6.2f%% %8.2fMB %10.2fkB/s %10.2fkB/s",
+                 t, dc * 100 / (dt > 0 ? dt : 1e9), m / 1024, rx / s / 1024, tx / s / 1024 }')
 
     if [ -n "$CONFIG_DIR" ]; then
         echo "$line" >> "$OUT"
@@ -229,6 +256,6 @@ while [ "$COUNT" -eq 0 ] || [ "$n" -lt "$COUNT" ]; do
         echo "$line"
     fi
 
-    prev_cpu=$cpu prev_rx=$rx prev_tx=$tx
+    prev_cpu=$cpu prev_t=$now prev_rx=$rx prev_tx=$tx
     n=$((n + 1))
 done

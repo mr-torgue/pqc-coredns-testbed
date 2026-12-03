@@ -96,20 +96,27 @@ def parse_proc_log(directory):
     proc_files = glob.glob(os.path.join(res_dir, "proc.log*"))
     if not proc_files:
         return None
-    cpu_values, mem_values, net = [], [], None
+    cpu_values, mem_values, rx_values, tx_values = [], [], [], []
     with open(proc_files[0], 'r') as file:
         for line in file:
             parts = line.split()
             if len(parts) < 5 or parts[0] == "TIME":
                 continue
             try:
-                cpu_values.append(float(parts[1].rstrip('%')))
-                mem_values.append(float(parts[2].rstrip('MB')))
-                net = (float(parts[3].replace('kB/s', '')), float(parts[4].replace('kB/s', '')))
+                cpu = float(parts[1].rstrip('%'))
+                mem = float(parts[2].rstrip('MB'))
+                rx = float(parts[3].replace('kB/s', ''))
+                tx = float(parts[4].replace('kB/s', ''))
             except ValueError:
                 continue
+            cpu_values.append(cpu)
+            mem_values.append(mem)
+            rx_values.append(rx)
+            tx_values.append(tx)
     if not cpu_values:
         return None
+    # average rate over the whole run (not just the last sample)
+    net = (round(statistics.mean(rx_values), 2), round(statistics.mean(tx_values), 2))
     return {"cpu_values": cpu_values, "mem_values_rss_mb": mem_values, "net_rx_tx": net}
 
 
