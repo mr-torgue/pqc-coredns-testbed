@@ -331,8 +331,9 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
         # a single measurement whose start/end are calculated from the repeats
         # NOTE: cousteau converts times with calendar.timegm(), i.e. as UTC,
         # so compute them in UTC explicitly (a local-time datetime would be
-        # sent shifted by its UTC offset)
-        start_time = datetime.now(timezone.utc).replace(tzinfo=None)
+        # sent shifted by its UTC offset). Atlas requires start_time to be in
+        # the future, so add a delay buffer on top of now.
+        start_time = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=args.start_delay)
         stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
         spread = args.repeat_spread if args.repeat_spread is not None else args.interval
         print("Recurring measurement window (UTC): start=%s stop=%s (local: %s -> %s)" % (
@@ -568,6 +569,7 @@ def parse_args():
     parser.add_argument("--repeats", type=int, default=1, help="recurring: nr of repeats, end = start + interval*repeats (default: 1)")
     parser.add_argument("--interval", type=int, default=120, help="recurring: interval in seconds (default: 120)")
     parser.add_argument("--repeat-spread", type=int, default=None, help="recurring: spread in seconds (default: same as interval)")
+    parser.add_argument("--start-delay", type=int, default=60, help="recurring: seconds in the future the measurement starts (default: 60; Atlas requires start_time in the future)")
     parser.add_argument("--nr-probes", type=int, default=5, help="Number of probes (max 1000, default: 5)")
     parser.add_argument("--probe-location", default="WW", help="WW, region (e.g. South-East) or comma-separated country codes (default: WW)")
     parser.add_argument("--reuse-id", type=int, default=0, help="Reuse probes from this measurement id (default: 0)")
