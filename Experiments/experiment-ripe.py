@@ -29,8 +29,8 @@ measurements finished stops the monitoring and downloads coredns.txt,
 cpu/mem/net logs, the pcap and the CoreFiles into --output-dir.
 
 Results are polled (not blindly waited on) via get_ripe_results and stored
-per combination as CSV; afterwards analyze.py / plot.py can be run
-immediately with --analyze.
+per combination as CSV (plus one combined CSV); --analyze writes a summary
+and plots via analyze_ripe.py.
 """
 
 import os
@@ -51,18 +51,19 @@ from ripe.atlas.cousteau import (
   AtlasSource,
   AtlasCreateRequest,
   AtlasStopRequest,
-  AtlasRequest,
 )
 
 from get_ripe_results import (
+  FAILED_STATUSES,
   get_measurement,
   get_assigned_probe_count,
   is_measurement_finished,
+  probe_ids_of,
+  scheduled_probe_count,
+  status_name,
   wait_for_measurement_finished,
   wait_for_results,
   get_measurements_with_metadata,
-  results_to_dataframe,
-  fetch_results,
   save_to_csv,
 )
 
@@ -77,8 +78,8 @@ DEFAULT_PROBE_TAGS = {
     "include": ["system-ipv4-works", "system-ipv4-stable-30d"],
     "exclude": ["system-v2", "system-v1"],
 }
-# Atlas "area" values usable as random-probe locations (in addition to WW)
-KNOWN_AREAS = {"WW", "North-West", "North-East", "South-West", "South-East"}
+# Atlas "area" source values usable as random-probe locations
+KNOWN_AREAS = {"WW", "West", "North-Central", "South-Central", "North-East", "South-East"}
 
 
 # ---------------------------------------------------------------------------
@@ -133,34 +134,56 @@ def describe_sources(sources):
 
 def get_assigned_probes(msm_id):
     """Return the list of probe ids Atlas assigned to a measurement."""
-    measurement = get_measurement(msm_id)
-    probes = (measurement or {}).get("probes", [])
-    return [p if isinstance(p, int) else p.get("id") for p in probes]
+    return probe_ids_of(get_measurement(msm_id, with_probes=True))
 
 
-def print_assigned_probes(msm_id, requested=None, timeout=30, poll_interval=5):
+def print_assigned_probes(msm_id, requested=None, timeout=180, poll_interval=10):
     """Print the probes Atlas assigned to a measurement and verify the count.
 
-    probes_count is set as soon as the measurement is created; the concrete
-    probe id list is populated asynchronously, so only wait briefly for it."""
+    Atlas schedules probes asynchronously: right after creation the
+    measurement is "Specified" and probes_scheduled / the probe list are still
+    empty. Wait until it left that state (or the probe list is complete), and
+    only abort when Atlas definitively scheduled fewer probes than requested.
+    The probe id list is only returned with ?optional_fields=probes.
+    """
     deadline = time.time() + timeout
-    ids, count, fetched = [], 0, False
-    while time.time() < deadline:
-        measurement = get_measurement(msm_id)
-        if measurement is None:
-            time.sleep(poll_interval)
-            continue
-        fetched = True
-        ids = [p if isinstance(p, int) else p.get("id") for p in measurement.get("probes", [])]
-        count = int(measurement.get("probes_count") or 0) or len(ids)
-        if ids and (requested is None or count >= requested):
+    measurement, ids, count, status = None, [], 0, ""
+    while True:
+        m = get_measurement(msm_id, with_probes=True)
+        if m is not None:
+            measurement = m
+            ids = probe_ids_of(m)
+            count = max(scheduled_probe_count(m), len(ids))
+            status = status_name(m)
+            status_id = (m.get("status") or {}).get("id") if isinstance(m.get("status"), dict) else None
+            scheduled = status_id not in (None, 0) and status.lower() != "specified"
+            if status.lower() in FAILED_STATUSES:
+                break
+            if ids and (requested is None or len(ids) >= requested):
+                break
+            # once scheduled, probes_scheduled is final (no need to wait longer)
+            if scheduled and count:
+                break
+        if time.time() >= deadline:
             break
         time.sleep(poll_interval)
-    print("Measurement %s selected %d probes (requested %s): %s" % (
-        msm_id, count, requested, ids if ids else "id list still pending"))
-    if fetched and requested is not None and count < requested:
-        raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
-                           % (msm_id, count, requested))
+
+    print("Measurement %s (status: %s) scheduled %d probes (requested %s): %s" % (
+        msm_id, status or "unknown", count, requested,
+        ids if ids else "probe id list not available yet"))
+    if measurement is None:
+        print("Warning: could not fetch measurement %s to verify its probes" % msm_id)
+        return ids
+    if status.lower() in FAILED_STATUSES:
+        raise RuntimeError("Measurement %s could not run (status: %s)" % (msm_id, status))
+    if requested is not None and count < requested:
+        if count == 0:
+            # scheduling can take a while on busy days; do not abort on it
+            print("Warning: Atlas did not report scheduled probes for measurement %s within %ds"
+                  % (msm_id, timeout))
+        else:
+            raise RuntimeError("Measurement %s scheduled only %d probes, but %d were requested"
+                               % (msm_id, count, requested))
     return ids
 
 
@@ -177,7 +200,7 @@ def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=
         return [AtlasSource(type="msm", value=reuse_id, requested=nr_probes)]
     if probe_location == "WW":
         print("Using %d random probes world-wide" % nr_probes)
-        return [AtlasSource(type="region", value="world", requested=nr_probes, tags=tags)]
+        return [AtlasSource(type="area", value="WW", requested=nr_probes, tags=tags)]
     if probe_location in KNOWN_AREAS:
         print("Using %d random probes from area %s" % (nr_probes, probe_location))
         return [AtlasSource(type="area", value=probe_location, requested=nr_probes, tags=tags)]
@@ -186,7 +209,11 @@ def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=
     r = nr_probes % len(countries)
     sources = []
     for index, c in enumerate(countries):
-        requested = n + (r if index == len(countries) - 1 else 0)
+        # spread the remainder over the first countries; Atlas rejects
+        # sources with requested=0
+        requested = n + (1 if index < r else 0)
+        if requested == 0:
+            continue
         print("Using %d random probes from country %s" % (requested, c))
         sources.append(AtlasSource(type="country", value=c, requested=requested, tags=tags))
     return sources
@@ -233,10 +260,7 @@ def create_measurement(definitions, sources, is_oneoff=True, start_time=None, st
     (is_success, response) = atlas_request.create()
     if is_success:
         ids = response["measurements"]
-        requested = sum(int(getattr(s, "requested", 0) or 0) for s in sources)
         print("Created measurement(s) %s" % (ids,))
-        for msm_id in ids:
-            print_assigned_probes(msm_id, requested=requested)
         return ids
     print("Request failed: %s" % (response,))
     return None
@@ -252,6 +276,10 @@ def stop_measurement(msm_id):
 
 class TestQueryFailed(Exception):
     """Raised when the cache warm-up test query fails; aborts the experiment."""
+
+
+class MeasurementCreationFailed(Exception):
+    """Raised when Atlas refuses to create a measurement; aborts the experiment."""
 
 
 def send_test_query(resolver, domain, port=53, tries=5, retry_delay=2):
@@ -288,7 +316,8 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
     `sources` are built once by the caller (build_sources) and reused for
     every combination. Combinations are executed sequentially by the caller;
     within a combination at most args.max_active measurements run at the same
-    time. Returns the list of measurement ids created for this combination.
+    time. Returns (measurement ids, results dataframe or None) for this
+    combination.
     """
     combo_label = "-".join(part for part in [algorithm, location] if part)
     created_ids = []
@@ -304,7 +333,7 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
             if len(active_ids) >= args.max_active:
                 time.sleep(args.poll_interval)
 
-    def launch(domain, use_sources, is_oneoff, start_time=None, stop_time=None,
+    def launch(domain, use_sources, is_oneoff, duration=None,
                interval=None, spread=None):
         wait_for_active_slot()
         definition = build_dns_definition(domain, args.resolver, description,
@@ -316,12 +345,29 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
                                   location=location)
         if not send_test_query(args.resolver, warmup, port=args.port):
             raise TestQueryFailed("test query for %s failed" % warmup)
+        start_time = stop_time = None
+        if duration is not None:
+            # computed right before creation (after waiting for a slot and
+            # the warm-up query) and slightly in the future, as Atlas rejects
+            # start times in the past.
+            # NOTE: cousteau converts times with calendar.timegm(), i.e. as
+            # UTC, so pass naive UTC datetimes
+            start_aware = datetime.now(timezone.utc) + timedelta(seconds=args.start_delay)
+            stop_aware = start_aware + timedelta(seconds=duration)
+            print("Recurring measurement window: start=%s stop=%s (local: %s -> %s)" % (
+                start_aware.isoformat(), stop_aware.isoformat(),
+                start_aware.astimezone().isoformat(), stop_aware.astimezone().isoformat()))
+            start_time = start_aware.replace(tzinfo=None)
+            stop_time = stop_aware.replace(tzinfo=None)
         ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
-            return None
+            raise MeasurementCreationFailed("could not create measurement for %s" % domain)
         created_ids.extend(ids)
         active_ids.update(ids)
+        requested = sum(int(getattr(src, "requested", 0) or 0) for src in use_sources)
+        for msm_id in ids:
+            print_assigned_probes(msm_id, requested=requested)
         return ids[0]
 
     # all measurements share the caller's sources; when no --prefix is given
@@ -329,20 +375,12 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
     use_probe_macro = not args.prefix
     if args.mode == "recurring":
         # a single measurement whose start/end are calculated from the repeats
-        # NOTE: cousteau converts times with calendar.timegm(), i.e. as UTC,
-        # so compute them in UTC explicitly (a local-time datetime would be
-        # sent shifted by its UTC offset)
-        start_time = datetime.now(timezone.utc).replace(tzinfo=None)
-        stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
         spread = args.repeat_spread if args.repeat_spread is not None else args.interval
-        print("Recurring measurement window (UTC): start=%s stop=%s (local: %s -> %s)" % (
-            start_time.isoformat(), stop_time.isoformat(),
-            start_time.astimezone().isoformat(), stop_time.astimezone().isoformat()))
         domain = build_query_name(args.domain, prefix=args.prefix,
                                   algorithm=algorithm, location=location,
                                   use_probe_macro=use_probe_macro)
         launch(domain, sources, is_oneoff=False,
-               start_time=start_time, stop_time=stop_time,
+               duration=args.interval * args.repeats,
                interval=args.interval, spread=spread)
     else:
         # one-off mode: one measurement per iteration (consecutive naming,
@@ -367,12 +405,17 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
             dfs_results.append(df)
         active_ids.discard(msm_id)
 
-    if dfs_results:
-        df_results = pd.concat(dfs_results, ignore_index=True)
-        name = combo_label or args.label or "results"
-        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name),
-                    location, algorithm, directory=str(out_dir))
-    return created_ids
+    if not dfs_results:
+        return created_ids, None
+    df_results = pd.concat(dfs_results, ignore_index=True)
+    # always add the columns, also when algorithm/location are empty
+    df_results["algorithm"] = algorithm
+    df_results["strategy"] = location
+    df_results["label"] = args.label
+    name = combo_label or "results"
+    save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name),
+                "", "", directory=str(out_dir))
+    return created_ids, df_results
 
 
 # ---------------------------------------------------------------------------
@@ -537,15 +580,12 @@ def build_description(args, resolver_corefile=None, ns_corefile=None):
     return "\n".join(lines), metadata
 
 
-def run_analysis(output_dir, label, analyze_script, plot_script):
-    """Run analyze.py and plot.py on the collected results immediately."""
-    if analyze_script and Path(analyze_script).exists():
-        subprocess.run(["python3", analyze_script, label, "--dir", str(output_dir),
-                        "--csv", str(Path(output_dir) / "results.csv")], check=False)
-    results_csv = Path(output_dir) / "results.csv"
-    if plot_script and Path(plot_script).exists() and results_csv.exists():
-        subprocess.run(["python3", plot_script, str(results_csv),
-                        "--outdir", str(Path(output_dir) / "plots")], check=False)
+def run_analysis(results, output_dir):
+    """Summarise and plot the RIPE results (analyze_ripe.py). analyze.py /
+    plot.py are meant for the local testbed output and do not understand
+    RIPE Atlas results."""
+    from analyze_ripe import analyze
+    analyze(results, str(Path(output_dir) / "plots"))
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +607,7 @@ def parse_args():
     parser.add_argument("--wait", action="store_true", help="Wait for a measurement to finish before starting the next (default: False)")
     parser.add_argument("--repeats", type=int, default=1, help="recurring: nr of repeats, end = start + interval*repeats (default: 1)")
     parser.add_argument("--interval", type=int, default=120, help="recurring: interval in seconds (default: 120)")
+    parser.add_argument("--start-delay", type=int, default=60, help="recurring: start the measurement this many seconds after creation (default: 60)")
     parser.add_argument("--repeat-spread", type=int, default=None, help="recurring: spread in seconds (default: same as interval)")
     parser.add_argument("--nr-probes", type=int, default=5, help="Number of probes (max 1000, default: 5)")
     parser.add_argument("--probe-location", default="WW", help="WW, region (e.g. South-East) or comma-separated country codes (default: WW)")
@@ -584,9 +625,7 @@ def parse_args():
     parser.add_argument("--monitor-fallback", default="monitor-v2.sh", help="Fallback monitoring script (system-wide)")
     parser.add_argument("--monitor-interval", type=int, default=1, help="Monitoring sample interval in seconds (default: 1)")
     parser.add_argument("--no-pcap", action="store_true", help="Do not capture a pcap while monitoring")
-    parser.add_argument("--analyze", action="store_true", help="Run analyze.py/plot.py immediately after the experiment")
-    parser.add_argument("--analyze-script", default="analyze.py", help="Path to analyze.py")
-    parser.add_argument("--plot-script", default="plot.py", help="Path to plot.py")
+    parser.add_argument("--analyze", action="store_true", help="Summarise and plot the results (analyze_ripe.py) after the experiment")
     parser.add_argument("--ssh-identity", default="", help="Private key file used for ssh/scp (default: ssh agent/config)")
     parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
@@ -708,6 +747,7 @@ def main():
     # run all combinations sequentially
     active_ids = set()
     all_ids = []
+    dfs = []
     combinations = [(a, l) for a in (args.algorithms or [""]) for l in (args.locations or [""])]
     if not args.algorithms and not args.locations:
         combinations = [("", "")]
@@ -718,32 +758,33 @@ def main():
                 time.sleep(args.spread)
             print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
                 index + 1, len(combinations), algorithm or "none", location or "none"))
-            ids = run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids)
+            ids, df = run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids)
             all_ids.extend(ids)
+            if df is not None:
+                dfs.append(df)
             metadata["measurements"].extend(ids)
             (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
 
-        # verify everything is done and collect all ripe results
-        print("Verifying that all measurements are finished...")
-        for msm_id in all_ids:
-            wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
-        dfs = []
-        for msm_id in all_ids:
-            expected = get_assigned_probe_count(msm_id)
-            df = wait_for_results(msm_id, label=args.label, expected_results=expected,
-                                  timeout=args.timeout, poll_interval=args.poll_interval)
-            if df is not None:
-                dfs.append(df)
+        # every combination already waited for its measurements and collected
+        # their results (incl. algorithm/strategy columns); combine them
         if dfs:
-            df_results = pd.concat(dfs, ignore_index=True)
-            save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "", directory=str(out_dir))
+            df_all = pd.concat(dfs, ignore_index=True)
+            results_csv = save_to_csv(df_all.to_csv(index=False), timestamp, args.label, "", "",
+                                      directory=str(out_dir))
+            print("All results written to %s" % results_csv)
+        else:
+            print("Warning: no results were collected")
         if all_ids:
             df_measurements = get_measurements_with_metadata(all_ids, args.label)
             if df_measurements is not None:
                 save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "",
                             directory=str(out_dir))
-    except (TestQueryFailed, RuntimeError) as e:
-        print("Aborting experiment: %s" % (e,))
+    except (TestQueryFailed, MeasurementCreationFailed, RuntimeError, KeyboardInterrupt) as e:
+        print("Aborting experiment: %s" % (e or type(e).__name__,))
+        # do not leave (recurring) measurements running on Atlas
+        for msm_id in all_ids + [i for i in active_ids if i not in all_ids]:
+            if not is_measurement_finished(msm_id):
+                stop_measurement(msm_id)
         if not args.no_monitor:
             if args.resolver_ssh:
                 stop_remote_monitor(args.resolver_ssh, args.label)
@@ -763,9 +804,10 @@ def main():
     print("Experiment finished. Results in %s (measurement ids: %s)" % (out_dir, all_ids))
 
     if args.analyze:
-        script_dir = Path(__file__).resolve().parent
-        run_analysis(out_dir, args.label,
-                     str(script_dir / args.analyze_script), str(script_dir / args.plot_script))
+        if dfs:
+            run_analysis(pd.concat(dfs, ignore_index=True), out_dir)
+        else:
+            print("Nothing to analyse")
 
 
 if __name__ == "__main__":
