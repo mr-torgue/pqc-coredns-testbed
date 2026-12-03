@@ -248,7 +248,8 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
         definition = build_dns_definition(domain, args.resolver, description,
                                           port=args.port, interval=interval, spread=spread,
                                           use_macros=uses_macros(domain))
-        send_test_query(args.resolver, domain, port=args.port)
+        # warm the cache with a literal name; $p macros are not resolvable here
+        send_test_query(args.resolver, "test.%s" % args.domain, port=args.port)
         ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
