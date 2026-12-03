@@ -137,6 +137,23 @@ def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=
     return sources
 
 
+def probe_tag_slugs(probe):
+    """Normalize a probe's tags to a set of lowercase slugs.
+
+    The Atlas API returns tags as [{'name': 'Home', 'slug': 'home'}, ...];
+    accept plain strings as well.
+    """
+    slugs = set()
+    for t in probe.get("tags", []) or []:
+        if isinstance(t, dict):
+            slug = t.get("slug") or t.get("name")
+            if slug:
+                slugs.add(str(slug).lower())
+        elif t:
+            slugs.add(str(t).lower())
+    return slugs
+
+
 def select_random_probe_ids(nr_probes, probe_location="WW", tags=None):
     """Select concrete probe ids (needed for --per-probe and probe-id prefixes)
     by querying the Atlas probe list and sampling from the matching probes."""
@@ -152,14 +169,14 @@ def select_random_probe_ids(nr_probes, probe_location="WW", tags=None):
     if not is_success:
         raise RuntimeError("Could not fetch probe list: %s" % (response,))
     candidates = response.get("results", [])
-    include = set(tags.get("include", []))
-    exclude = set(tags.get("exclude", []))
+    include = {str(t).lower() for t in tags.get("include", [])}
+    exclude = {str(t).lower() for t in tags.get("exclude", [])}
     if probe_location not in ("WW",) and probe_location not in KNOWN_AREAS:
         countries = {c.strip() for c in probe_location.split(",") if c.strip()}
         candidates = [p for p in candidates if p.get("country_code") in countries]
 
     def matches(p):
-        ptags = set(p.get("tags", []) or [])
+        ptags = probe_tag_slugs(p)
         if not include.issubset(ptags):
             return False
         if exclude & ptags:
