@@ -35,6 +35,7 @@ immediately with --analyze.
 
 import os
 import re
+import sys
 import json
 import time
 import argparse
@@ -130,13 +131,22 @@ def describe_sources(sources):
     return lines
 
 
-def print_assigned_probes(msm_id):
-    """Print the probe ids Atlas assigned to a measurement."""
+def get_assigned_probes(msm_id):
+    """Return the list of probe ids Atlas assigned to a measurement."""
     measurement = get_measurement(msm_id)
     probes = (measurement or {}).get("probes", [])
-    if probes:
-        ids = [p if isinstance(p, int) else p.get("id") for p in probes]
-        print("Measurement %s uses probes: %s" % (msm_id, ids))
+    return [p if isinstance(p, int) else p.get("id") for p in probes]
+
+
+def print_assigned_probes(msm_id, requested=None):
+    """Print the probe ids Atlas assigned to a measurement and verify that
+    the expected amount of probes was selected."""
+    ids = get_assigned_probes(msm_id)
+    print("Measurement %s selected probes (%d): %s" % (msm_id, len(ids), ids))
+    if requested is not None and len(ids) < requested:
+        raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
+                           % (msm_id, len(ids), requested))
+    return ids
 
 
 def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=None):
@@ -208,9 +218,10 @@ def create_measurement(definitions, sources, is_oneoff=True, start_time=None, st
     (is_success, response) = atlas_request.create()
     if is_success:
         ids = response["measurements"]
+        requested = sum(int(getattr(s, "requested", 0) or 0) for s in sources)
         print("Created measurement(s) %s" % (ids,))
         for msm_id in ids:
-            print_assigned_probes(msm_id)
+            print_assigned_probes(msm_id, requested=requested)
         return ids
     print("Request failed: %s" % (response,))
     return None
@@ -224,16 +235,23 @@ def stop_measurement(msm_id):
         print("Could not stop measurement %s: %s" % (msm_id, response))
 
 
+class TestQueryFailed(Exception):
+    """Raised when the cache warm-up test query fails; aborts the experiment."""
+
+
 def send_test_query(resolver, domain, port=53):
-    """Send a plain DNS query (outside of RIPE) so the zone is cached."""
+    """Send a plain DNS query (outside of RIPE) so the zone is cached.
+    Returns True on success, False on failure."""
     try:
         custom_resolver = dns.resolver.Resolver()
         custom_resolver.nameservers = [resolver]
         custom_resolver.port = port
         custom_resolver.resolve(domain, 'A')
-        print("Test query for %s via %s:%d sent" % (domain, resolver, port))
+        print("Test query for %s via %s:%d succeeded" % (domain, resolver, port))
+        return True
     except Exception as e:
-        print("Test query for %s failed: %s" % (domain, e))
+        print("Test query for %s via %s:%d failed: %s" % (domain, resolver, port, e))
+        return False
 
 
 def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval):
@@ -273,10 +291,11 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
                                           port=args.port, interval=interval, spread=spread,
                                           use_macros=uses_macros(domain))
         # warm the cache with a literal name of this combination; $p macros
-        # are not resolvable here
+        # are not resolvable here. abort the experiment if the test query fails
         warmup = build_query_name(args.domain, prefix="test", algorithm=algorithm,
                                   location=location)
-        send_test_query(args.resolver, warmup, port=args.port)
+        if not send_test_query(args.resolver, warmup, port=args.port):
+            raise TestQueryFailed("test query for %s failed" % warmup)
         ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
@@ -624,6 +643,13 @@ def main():
     print("Probe source filter:")
     for line in describe_sources(sources):
         print("  " + line)
+    if args.probe_list:
+        print("Selected probes: %s" % (args.probe_list,))
+    elif args.reuse_id > 0:
+        reused = get_assigned_probes(args.reuse_id)
+        print("Selected probes (from measurement %d): %s" % (args.reuse_id, reused))
+    else:
+        print("Selected probes will be printed after each measurement is created")
 
     # fetch CoreFiles from resolver / nameserver
     resolver_corefile = None
@@ -657,36 +683,45 @@ def main():
     combinations = [(a, l) for a in (args.algorithms or [""]) for l in (args.locations or [""])]
     if not args.algorithms and not args.locations:
         combinations = [("", "")]
-    for index, (algorithm, location) in enumerate(combinations):
-        if index > 0 and args.spread > 0:
-            print("Spreading combination starts over %ds..." % args.spread)
-            time.sleep(args.spread)
-        print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
-            index + 1, len(combinations), algorithm or "none", location or "none"))
-        ids = run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids)
-        all_ids.extend(ids)
-        metadata["measurements"].extend(ids)
-        (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
+    try:
+        for index, (algorithm, location) in enumerate(combinations):
+            if index > 0 and args.spread > 0:
+                print("Spreading combination starts over %ds..." % args.spread)
+                time.sleep(args.spread)
+            print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
+                index + 1, len(combinations), algorithm or "none", location or "none"))
+            ids = run_combination(algorithm, location, args, sources, out_dir, timestamp, active_ids)
+            all_ids.extend(ids)
+            metadata["measurements"].extend(ids)
+            (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
 
-    # verify everything is done and collect all ripe results
-    print("Verifying that all measurements are finished...")
-    for msm_id in all_ids:
-        wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
-    dfs = []
-    for msm_id in all_ids:
-        expected = get_assigned_probe_count(msm_id)
-        df = wait_for_results(msm_id, label=args.label, expected_results=expected,
-                              timeout=args.timeout, poll_interval=args.poll_interval)
-        if df is not None:
-            dfs.append(df)
-    if dfs:
-        df_results = pd.concat(dfs, ignore_index=True)
-        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "", directory=str(out_dir))
-    if all_ids:
-        df_measurements = get_measurements_with_metadata(all_ids, args.label)
-        if df_measurements is not None:
-            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "",
-                        directory=str(out_dir))
+        # verify everything is done and collect all ripe results
+        print("Verifying that all measurements are finished...")
+        for msm_id in all_ids:
+            wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
+        dfs = []
+        for msm_id in all_ids:
+            expected = get_assigned_probe_count(msm_id)
+            df = wait_for_results(msm_id, label=args.label, expected_results=expected,
+                                  timeout=args.timeout, poll_interval=args.poll_interval)
+            if df is not None:
+                dfs.append(df)
+        if dfs:
+            df_results = pd.concat(dfs, ignore_index=True)
+            save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "", directory=str(out_dir))
+        if all_ids:
+            df_measurements = get_measurements_with_metadata(all_ids, args.label)
+            if df_measurements is not None:
+                save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "",
+                            directory=str(out_dir))
+    except (TestQueryFailed, RuntimeError) as e:
+        print("Aborting experiment: %s" % (e,))
+        if not args.no_monitor:
+            if args.resolver_ssh:
+                stop_remote_monitor(args.resolver_ssh, args.label)
+            if args.nameserver_ssh:
+                stop_remote_monitor(args.nameserver_ssh, args.label)
+        sys.exit(1)
 
     # stop monitoring and download the data
     if not args.no_monitor:
