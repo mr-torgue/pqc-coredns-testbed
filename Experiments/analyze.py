@@ -316,22 +316,22 @@ def load_json(directory):
         sys.exit(1)
     # check 5
     return json_data
-def analyse_directories(keyword):
+def analyse_directories(keyword, base_dir=".", csv_output="results.csv"):
     """Find directories starting with the keyword and analyse them."""
-    directories = [d for d in os.listdir(".") if os.path.isdir(d) and d.startswith(keyword)]
+    directories = [d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d)) and d.startswith(keyword)]
     
     if not directories:
-        print(f"Error: No directories found starting with '{keyword}'.")
+        print(f"Error: No directories found starting with '{keyword}' in {base_dir}.")
         return
     
     results = []
 
     for directory in directories:
         print(f"\nAnalysing directory: {directory}")
-        stats = analyse_directory(directory)
+        stats = analyse_directory(os.path.join(base_dir, directory))
         
         # Read JSON file
-        json_data = load_json(directory)
+        json_data = load_json(os.path.join(base_dir, directory))
 
         if stats:
             print("Statistics:")
@@ -376,7 +376,7 @@ def analyse_directories(keyword):
             if 'UDP-DoQ' in result['label']:
                 result['client'] = 'UDP-DoQ'
                 result['label'] = result['label'].replace('UDP-DoQ', '').replace('--', '-').strip('-')
-        with open('results.csv', 'w', newline='') as csvfile:
+        with open(csv_output, 'w', newline='') as csvfile:
             fieldnames = [
                 'directory', 'count', 'nodnssec', 'domain', 'algorithm', 'client', 'label',
                          'client_rtt_avg', 'client_rtt_std_dev', 'res_rtt_avg', 'res_rtt_std_dev',
@@ -464,13 +464,16 @@ Algorithm & Client & Mode & \textbf{Client RTT Avg (ms)} & \textbf{Res RTT Avg (
             latex_content += r"""\hline
 \end{tabular}
 """
-            with open('results.tex', 'w') as texfile:
+            tex_output = os.path.splitext(csv_output)[0] + '.tex'
+            with open(tex_output, 'w') as texfile:
                 texfile.write(latex_content)
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python analyse.py [keyword]")
-    else:
-        keyword = sys.argv[1]
-        analyse_directories(keyword)
+    import argparse
+    parser = argparse.ArgumentParser(description="Analyse experiment directories and write results.csv/results.tex")
+    parser.add_argument("keyword", help="Analyse directories starting with this keyword")
+    parser.add_argument("--dir", default=".", help="Base directory containing the experiment folders (default: cwd)")
+    parser.add_argument("--csv", default="results.csv", help="Output CSV path (default: results.csv)")
+    args = parser.parse_args()
+    analyse_directories(args.keyword, base_dir=args.dir, csv_output=args.csv)
 

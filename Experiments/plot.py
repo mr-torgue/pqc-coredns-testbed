@@ -72,17 +72,16 @@ def generate_boxplots(results_df, output_dir):
     plt.close()
 
 
-def generate_plots():
+def generate_plots(results_csv='results.csv', output_dir='plots'):
     """
-    Generate plots from results.csv:
+    Generate plots from a results CSV:
     1. For every client, plot the metric for all algorithms.
     2. For every algorithm, plot the metric for all clients.
     3. Boxplots for CPU and memory usage.
     """
-    results_df = pd.read_csv('results.csv', keep_default_na=False)
+    results_df = pd.read_csv(results_csv, keep_default_na=False)
     
     # Create a directory to save the plots
-    output_dir = 'plots'
     os.makedirs(output_dir, exist_ok=True)
     
     metrics = [
@@ -164,4 +163,9 @@ def generate_plots():
 
 
 if __name__ == '__main__':
-    generate_plots()
+    import argparse
+    parser = argparse.ArgumentParser(description="Generate plots from a results CSV")
+    parser.add_argument("results_csv", nargs="?", default="results.csv", help="Path to results.csv (default: results.csv)")
+    parser.add_argument("--outdir", default="plots", help="Directory for the plots (default: plots)")
+    args = parser.parse_args()
+    generate_plots(results_csv=args.results_csv, output_dir=args.outdir)

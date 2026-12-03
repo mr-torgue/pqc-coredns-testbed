@@ -1,413 +1,689 @@
-'''
-Sends 25 requests for test%d.example.local
-'''
+"""
+Orchestrates RIPE Atlas DNS experiments against the PQC CoreDNS testbed.
+
+For every algorithm x location combination it creates RIPE Atlas DNS
+measurements querying [prefix].[algorithm]-[location].[domain] (the middle
+part is omitted when algorithm/location are not set). Combinations run
+sequentially: one combination is waited on before the next one starts.
+
+Measurement modes:
+  one-off   (--mode oneoff):   one measurement per iteration i, querying
+              [prefix][i].[algorithm]-[location].[domain]. --wait waits for
+              each measurement before starting the next (default: False),
+              --per-probe creates one measurement per probe.
+  recurring (--mode recurring): a single measurement with --repeats repeats;
+              start/end are calculated from --interval (default: 120s) and
+              --repeat-spread (default: same as interval).
+
+Probe selection (--nr-probes, or --probes / --reuse-id):
+  random probes filtered by --probe-location (WW, a region such as
+  South-East, or a comma-separated list of country codes), reusing the
+  default stable-IPv4 tags, or probes of a previous measurement, or a
+  hardcoded list of probe ids.
+
+At most --max-active (default: 20) measurements are active at the same time.
+
+Optionally the script SSHes into the resolver (--resolver-ssh) and the
+nameserver (--nameserver-ssh) to download the active CoreFile + config.json,
+starts monitor-process.sh (fallback: monitor-v2.sh) there, and after all
+measurements finished stops the monitoring and downloads coredns.txt,
+cpu/mem/net logs, the pcap and the CoreFiles into --output-dir.
+
+Results are polled (not blindly waited on) via get_ripe_results and stored
+per combination as CSV; afterwards analyze.py / plot.py can be run
+immediately with --analyze.
+"""
 
 import os
+import re
+import json
+import time
+import random
 import argparse
+import subprocess
+from datetime import datetime, timedelta
+from pathlib import Path
+
 import dns.resolver
 import pandas as pd
-import time
-
-from time import sleep
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
 from ripe.atlas.cousteau import (
   Dns,
-  Measurement,
   AtlasSource,
   AtlasCreateRequest,
-  AtlasLatestRequest
+  AtlasStopRequest,
+  AtlasRequest,
 )
-from get_ripe_results import get_results_with_metadata, get_measurements_with_metadata, save_to_csv
+
+from get_ripe_results import (
+  get_measurement,
+  get_assigned_probe_count,
+  is_measurement_finished,
+  wait_for_measurement_finished,
+  wait_for_results,
+  get_measurements_with_metadata,
+  results_to_dataframe,
+  fetch_results,
+  save_to_csv,
+)
 
 load_dotenv()
 ATLAS_API_KEY = os.getenv("ATLAS_API_KEY")
 
+# optional private key used for all ssh/scp calls (set via --ssh-identity)
+SSH_IDENTITY = None
 
-def poll_results_with_timeout(ids, label, algorithm, strategy, timeout=300, initial_interval=5):
+MAX_ACTIVE_MEASUREMENTS = 20
+DEFAULT_PROBE_TAGS = {
+    "include": ["system-ipv4-works", "system-ipv4-stable-30d"],
+    "exclude": ["system-v2", "system-v1"],
+}
+# Atlas "area" values usable as random-probe locations (in addition to WW)
+KNOWN_AREAS = {"WW", "North-West", "North-East", "South-West", "South-East"}
+
+
+# ---------------------------------------------------------------------------
+# query name construction
+# ---------------------------------------------------------------------------
+
+def build_query_name(domain, prefix="", algorithm="", location="", iteration=None, probe_id=None):
+    """Build [prefix][iteration].[algorithm]-[location].[domain].
+
+    - prefix defaults to the probe id when not given (per-probe mode)
+    - iteration appends a consecutive number to the prefix: test -> test3
+    - the [algorithm]-[location] middle part is omitted if both are empty
     """
-    Polls for results with a timeout and exponential backoff.
-    Args:
-        ids: List of measurement IDs.
-        label: Label for the measurement.
-        algorithm: Algorithm used.
-        strategy: Strategy used.
-        timeout: Maximum time to wait (in seconds).
-        initial_interval: Initial polling interval (in seconds).
-    Returns:
-        Tuple of (df_measurements, df_results) or (None, None) if timeout occurs.
-    """
-    start_time = time.time()
-    current_interval = initial_interval
-    max_interval = 30  # Maximum polling interval (in seconds)
-    
-    while time.time() - start_time < timeout:
-        (df_measurements, df_results) = get_results_with_metadata(ids, label, algorithm, strategy)
-        if df_measurements is not None and df_results is not None:
-            return (df_measurements, df_results)
-        
-        # Exponential backoff with a cap
-        print(f"No results yet. Waiting for {current_interval} seconds...")
-        sleep(current_interval)
-        current_interval = min(current_interval * 2, max_interval)
-    
-    print(f"Timeout reached after {timeout} seconds. No results obtained.")
-    return (None, None)
+    label = prefix
+    if not label and probe_id is not None:
+        label = str(probe_id)
+    if iteration is not None:
+        label = "%s%d" % (label, iteration)
+    middle = "-".join(part for part in [algorithm, location] if part)
+    labels = [part for part in [label, middle] if part]
+    if not labels:
+        return domain
+    return "%s.%s" % (".".join(labels), domain)
 
 
-'''
-run a measurement, wait until the results are in, and return results
-'''
-def run_measurement(nr_sources, resolver, domain, description, label, algorithm, strategy, country, reuse_probes_msm_id, probes):
+# ---------------------------------------------------------------------------
+# probe selection
+# ---------------------------------------------------------------------------
+
+def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=None):
+    """Build the list of AtlasSource objects (order of preference: explicit
+    probe list, reuse of a previous measurement, random probes by location)."""
+    tags = tags or DEFAULT_PROBE_TAGS
+    probes = probes or []
     if len(probes) > 0:
-        print("Using %d probes from list %s" % (nr_sources, probes))
-        source = AtlasSource(
-            type="probes",
-            value=",".join(map(str, probes)),
-            requested=len(probes)
-        )
-    elif reuse_probes_msm_id > 0:
-        print("Using %d probes from measurement %d" % (nr_sources, reuse_probes_msm_id))
-        source = AtlasSource(
-            type="msm",
-            value=reuse_probes_msm_id,
-            requested=nr_sources
-        )
-    elif country == "WW":
-        print("Using %d random probes world-wide" % (nr_sources))
-        source = AtlasSource(
-            type="area",
-            value="WW",
-            requested=nr_sources,
-            tags={"include":["system-ipv4-works", "system-ipv4-stable-30d"], "exclude": ["system-v2", "system-v1"]}
-            #tags={"include":["system-ipv4-works", "system-ipv4-stable-30d", "system-v2"]}
-        )
-    else:
-        print("Using %d random probes from country %s" % (nr_sources, country))
-        source = AtlasSource(
-            type="countries",
-            value=country.split(","),
-            requested=nr_sources,
-            tags={"include":["system-ipv4-works", "system-ipv4-stable-30d"], "exclude": ["system-v2", "system-v1"]}
-            #tags={"include":["system-ipv4-works", "system-ipv4-stable-30d", "system-v2"]}
-        )
-    measurement = Dns(
-        af=4,
-        description=description,
-        query_class="IN",
-        query_type="A",
-        query_argument=domain,
-        target=resolver,
-        use_probe_resolver=False,
-        set_rd_bit=True,
-        set_nsid_bit=True,
-        udp_payload_size=1232,
-    )
-    # send request
-    atlas_request = AtlasCreateRequest(
-        key=ATLAS_API_KEY,
-        measurements=[measurement],
-        sources=[source],
-        is_oneoff=True
-    )
-    (is_success, response) = atlas_request.create()
-    if is_success:
-        ids = response["measurements"]
-        print("Success! Collecting results for %s!" % (ids))
-        # Use the improved polling mechanism
-        (df_measurements, df_results) = poll_results_with_timeout(ids, label, algorithm, strategy, timeout=300, initial_interval=5)
-        if df_measurements is None or df_results is None:
-            return (None, None, None)
-    else:
-        print("Request failed: %s" % (response))
-        return (None, None, None)
-    return (df_measurements, df_results, ids)
-
-
-'''
-runs the experiments but waits for each measurement to complete before starting the next one
-prevents that the servers need to handle more than one request at a time
-when one-by-one is true, it only does measurements with 1 probe at a time
-'''
-def run_experiment_wait(nr_sources, nr_queries, resolver, domain, description, label, algorithm, strategy, country, reuse_probes_msm_id=0, probes=[], one_by_one=True):
-    description = "%s {\"algorithm\": \"%s\", \"strategy\": \"%s\", \"label\": \"%s\"}" % (description, algorithm, strategy, label)
-    dfs_measurements = []
-    dfs_results = []
-    delta = nr_queries
-    if probes != [] and len(probes) != nr_sources:
-        print("When providing probes, make sure they equal nr_sources!")
-        return
-    if one_by_one:
-        delta = 1
-    print("running experiments with delta %d" % (delta))
-    for i in range(0, nr_sources, delta):
-        # sel_probes is the same as probes if one_by_one is false
-        # if one_by_one is true, we try to select probes[i]
-        sel_probes = []
-        if one_by_one:
-            try:
-                sel_probes.append(probes[i])
-            except:
-                None
-        else:
-            sel_probes = probes
-        (df_measurements, df_results, ids) = run_measurement(delta, resolver, domain, description, label, algorithm, strategy, country, reuse_probes_msm_id, sel_probes)
-        if df_measurements is None or df_results is None or len(ids) != 1:
-            print("dataframes should not be empty")
-            return
-        # to make sure we use the same probe for future measurements
-        reuse_msm_id = ids[0]
-        dfs_measurements.append(df_measurements)
-        dfs_results.append(df_results)
-        prefix, suffix = domain.split(".", 1)
-        for i in range(nr_queries):
-            newdomain = "%s%d.%s" % (prefix, i, suffix)
-            (df_measurements, df_results, ids) = run_measurement(delta, resolver, newdomain, description, label, algorithm, strategy, country, reuse_msm_id, sel_probes)
-            if df_measurements is None or df_results is None:
-                print("dataframes should not be empty")
-            else:
-                dfs_measurements.append(df_measurements)
-                dfs_results.append(df_results)
-    # combine all the dataframes and write it to a CSV file
-    timestamp = pd.Timestamp.now().strftime("%Y-%m-%d_%H-%M-%S")
-    # save measurements
-    df_measurements = pd.concat([x for x in dfs_measurements], ignore_index=True)
-    csv = df_measurements.to_csv(index=False)
-    save_to_csv(csv, timestamp, "measurements-%s" % label, strategy, algorithm)
-    # save results
-    df_results = pd.concat([x for x in dfs_results], ignore_index=True)
-    csv = df_results.to_csv(index=False)
-    save_to_csv(csv, timestamp, label, strategy, algorithm)
-
-'''
-runs the experiment
-in order of preference uses the following probes:
-1. specified by `probes` array
-2. reuses probes used in measurement `reuse_probes_msm_id`
-3. randomly selects probes from given country
-'''
-def run_experiment(nr_sources, nr_queries, resolver, domain, description, label, algorithm, strategy, country, reuse_probes_msm_id=0, probes=[]):
-    description = "%s {\"algorithm\": \"%s\", \"strategy\": \"%s\", \"label\": \"%s\"}" % (description, algorithm, strategy, label)
+        print("Using %d probes from list %s" % (len(probes), probes))
+        return [AtlasSource(type="probes", value=",".join(map(str, probes)), requested=len(probes))]
+    if reuse_id > 0:
+        print("Using %d probes from measurement %d" % (nr_probes, reuse_id))
+        return [AtlasSource(type="msm", value=reuse_id, requested=nr_probes)]
+    if probe_location == "WW":
+        print("Using %d random probes world-wide" % nr_probes)
+        return [AtlasSource(type="area", value="WW", requested=nr_probes, tags=tags)]
+    if probe_location in KNOWN_AREAS:
+        print("Using %d random probes from area %s" % (nr_probes, probe_location))
+        return [AtlasSource(type="area", value=probe_location, requested=nr_probes, tags=tags)]
+    countries = [c.strip() for c in probe_location.split(",") if c.strip()]
+    n = nr_probes // len(countries)
+    r = nr_probes % len(countries)
     sources = []
-    if len(probes) > 0:
-        source = AtlasSource(
-            type="probes",
-            value=",".join(map(str, probes)),
-            requested=len(probes)
-        )
-        sources.append(source)
-    elif reuse_probes_msm_id > 0:
-        source = AtlasSource(
-            type="msm",
-            value=reuse_probes_msm_id,
-            requested=nr_sources
-        )
-        sources.append(source)
-    elif country == "WW":
-        source = AtlasSource(
-            type="area",
-            value="WW",
-            requested=nr_sources,
-            tags={"include":["system-ipv4-works", "system-ipv4-stable-30d"], "exclude": ["system-v2", "system-v1"]}
-            #tags={"include":["system-ipv4-works", "system-ipv4-stable-30d", "system-v2"]}
-        )
-        sources.append(source)
-    elif country == "South-East":
-        source = AtlasSource(
-            type="area",
-            value="South-East",
-            requested=nr_sources,
-            tags={"include":["system-ipv4-works", "system-ipv4-stable-30d"], "exclude": ["system-v2", "system-v1"]}
-            #tags={"include":["system-ipv4-works", "system-ipv4-stable-30d", "system-v2"]}
-        )
-        sources.append(source)
-    else:
-        countries = country.split(",")
-        n = int(nr_sources / len(countries))
-        r = nr_sources % len(countries)
-        for index, c in enumerate(countries):
-            if index == (len(countries) - 1):
-                n = n + r
-            source = AtlasSource(
-                type="country",
-                value=c.strip(),
-                requested=n,
-                tags={"include":["system-ipv4-works", "system-ipv4-stable-30d"], "exclude": ["system-v2", "system-v1"]}
-                #tags={"include":["system-ipv4-works", "system-ipv4-stable-30d", "system-v2"]}
-            )
-            sources.append(source)
-    prefix, suffix = domain.split(".", 1)
-    measurements=[]
-    # add domain, we can exclude it later (for caching)
-    measurements.append(Dns(
+    for index, c in enumerate(countries):
+        requested = n + (r if index == len(countries) - 1 else 0)
+        print("Using %d random probes from country %s" % (requested, c))
+        sources.append(AtlasSource(type="country", value=c, requested=requested, tags=tags))
+    return sources
+
+
+def select_random_probe_ids(nr_probes, probe_location="WW", tags=None):
+    """Select concrete probe ids (needed for --per-probe and probe-id prefixes)
+    by querying the Atlas probe list and sampling from the matching probes."""
+    tags = tags or DEFAULT_PROBE_TAGS
+    params = {"is_public": True, "page_size": 1000}
+    if probe_location not in ("WW",) and probe_location not in KNOWN_AREAS:
+        countries = [c.strip() for c in probe_location.split(",") if c.strip()]
+        if len(countries) == 1:
+            params["country"] = countries[0]
+    url_path = "/api/v2/probes/"
+    request = AtlasRequest(**{"url_path": url_path})
+    (is_success, response) = request.get(**params)
+    if not is_success:
+        raise RuntimeError("Could not fetch probe list: %s" % (response,))
+    candidates = response.get("results", [])
+    include = set(tags.get("include", []))
+    exclude = set(tags.get("exclude", []))
+    if probe_location not in ("WW",) and probe_location not in KNOWN_AREAS:
+        countries = {c.strip() for c in probe_location.split(",") if c.strip()}
+        candidates = [p for p in candidates if p.get("country_code") in countries]
+
+    def matches(p):
+        ptags = set(p.get("tags", []) or [])
+        if not include.issubset(ptags):
+            return False
+        if exclude & ptags:
+            return False
+        return True
+
+    candidates = [p for p in candidates if matches(p)]
+    if len(candidates) < nr_probes:
+        raise RuntimeError("Only %d probes match the filter, need %d" % (len(candidates), nr_probes))
+    selected = random.sample(candidates, nr_probes)
+    return [p["id"] for p in selected]
+
+
+# ---------------------------------------------------------------------------
+# measurement creation / running
+# ---------------------------------------------------------------------------
+
+def build_dns_definition(domain, resolver, description, port=53,
+                         interval=None, spread=None):
+    kwargs = dict(
         af=4,
         description=description,
         query_class="IN",
         query_type="A",
         query_argument=domain,
         target=resolver,
+        port=port,
         use_probe_resolver=False,
         set_rd_bit=True,
         set_nsid_bit=True,
         udp_payload_size=1232,
-    ))
-    for i in range(nr_queries):
-        newdomain = "%s%d.%s" % (prefix, i, suffix)
-        measurements.append(Dns(
-            af=4,
-            description=description,
-            query_class="IN",
-            query_type="A",
-            query_argument=newdomain,
-            target=resolver,
-            use_probe_resolver=False,
-            set_rd_bit=True,
-            set_nsid_bit=True,
-            udp_payload_size=1232,
-        ))
+    )
+    if interval is not None:
+        kwargs["interval"] = interval
+    if spread is not None:
+        kwargs["spread"] = spread
+    return Dns(**kwargs)
 
+
+def create_measurement(definitions, sources, is_oneoff=True, start_time=None, stop_time=None):
+    """Create a measurement and return the list of measurement ids (or None)."""
     atlas_request = AtlasCreateRequest(
         key=ATLAS_API_KEY,
-        measurements=measurements,
+        measurements=definitions,
         sources=sources,
-        is_oneoff=True
+        is_oneoff=is_oneoff,
+        start_time=start_time,
+        stop_time=stop_time,
     )
-
     (is_success, response) = atlas_request.create()
     if is_success:
         ids = response["measurements"]
-        print("Success! Saving %d ids %s to CSV!" % (len(ids), ids))
-        # Use the improved polling mechanism
-        (df_measurements, df_results) = poll_results_with_timeout(ids, label, algorithm, strategy, timeout=300, initial_interval=10)
-        if df_measurements is not None and df_results is not None:
-            timestamp = pd.Timestamp.now().strftime("%Y-%m-%d_%H-%M-%S")
-            csv = df_measurements.to_csv(index=False)
-            save_to_csv(csv, timestamp, "measurements-%s" % label, strategy, algorithm)
-            csv = df_results.to_csv(index=False)
-            save_to_csv(csv, timestamp, label, strategy, algorithm)
-        else:
-            print("Failed to collect results within the timeout period.")
+        print("Created measurement(s) %s" % (ids,))
+        return ids
+    print("Request failed: %s" % (response,))
+    return None
+
+
+def stop_measurement(msm_id):
+    (is_success, response) = AtlasStopRequest(key=ATLAS_API_KEY, msm_id=msm_id).create()
+    if is_success:
+        print("Stopped measurement %s" % (msm_id,))
     else:
-        print("Request failed: %s" % (response))
+        print("Could not stop measurement %s: %s" % (msm_id, response))
+
+
+def send_test_query(resolver, domain, port=53):
+    """Send a plain DNS query (outside of RIPE) so the zone is cached."""
+    try:
+        custom_resolver = dns.resolver.Resolver()
+        custom_resolver.nameservers = [resolver]
+        custom_resolver.port = port
+        custom_resolver.resolve(domain, 'A')
+        print("Test query for %s via %s:%d sent" % (domain, resolver, port))
+    except Exception as e:
+        print("Test query for %s failed: %s" % (domain, e))
+
+
+def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval):
+    """Poll until the measurement has results, then return them as dataframe."""
+    expected = get_assigned_probe_count(msm_id)
+    return wait_for_results(msm_id, label=label, algorithm=algorithm,
+                            strategy=location, expected_results=expected,
+                            timeout=timeout, poll_interval=poll_interval)
+
+
+def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids):
+    """Run all measurements for one algorithm x location combination.
+
+    Combinations are executed sequentially by the caller; within a
+    combination at most args.max_active measurements run at the same time.
+    Returns the list of measurement ids created for this combination.
+    """
+    combo_label = "-".join(part for part in [algorithm, location] if part)
+    created_ids = []
+
+    def make_sources_for(probe_subset):
+        if probe_subset is not None:
+            return build_sources(len(probe_subset), probes=probe_subset)
+        return build_sources(args.nr_probes, probe_location=args.probe_location,
+                             reuse_id=args.reuse_id, probes=args.probe_list)
+
+    def wait_for_active_slot():
+        """Block until fewer than max_active measurements are unfinished."""
+        while len(active_ids) >= args.max_active:
+            for msm_id in list(active_ids):
+                if is_measurement_finished(msm_id):
+                    active_ids.discard(msm_id)
+            if len(active_ids) >= args.max_active:
+                time.sleep(args.poll_interval)
+
+    def launch(domain, sources, is_oneoff, start_time=None, stop_time=None,
+               interval=None, spread=None):
+        wait_for_active_slot()
+        definition = build_dns_definition(domain, args.resolver, args.description,
+                                          port=args.port, interval=interval, spread=spread)
+        send_test_query(args.resolver, domain, port=args.port)
+        ids = create_measurement([definition], sources, is_oneoff=is_oneoff,
+                                 start_time=start_time, stop_time=stop_time)
+        if ids is None:
+            return None
+        created_ids.extend(ids)
+        active_ids.update(ids)
+        return ids[0]
+
+    if args.mode == "recurring":
+        # a single measurement whose start/end are calculated from the repeats
+        start_time = datetime.now()
+        stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
+        spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+        domain = build_query_name(args.domain, prefix=args.prefix,
+                                  algorithm=algorithm, location=location)
+        launch(domain, make_sources_for(None), is_oneoff=False,
+               start_time=start_time, stop_time=stop_time,
+               interval=args.interval, spread=spread)
+    else:
+        # one-off mode: one measurement per iteration (consecutive naming)
+        groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
+        for group in groups:
+            for i in range(args.iterations):
+                probe_id = group[0] if group else None
+                domain = build_query_name(args.domain, prefix=args.prefix,
+                                          algorithm=algorithm, location=location,
+                                          iteration=i if args.iterations > 1 else None,
+                                          probe_id=probe_id)
+                msm_id = launch(domain, make_sources_for(group), is_oneoff=True)
+                if msm_id is not None and args.wait:
+                    wait_for_measurement_finished(msm_id, timeout=args.timeout,
+                                                  poll_interval=args.poll_interval)
+                    active_ids.discard(msm_id)
+
+    # wait for everything of this combination, then collect the results once
+    dfs_results = []
+    for msm_id in created_ids:
+        wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
+        df = wait_and_collect(msm_id, args.label, algorithm, location,
+                              args.timeout, args.poll_interval)
+        if df is not None:
+            dfs_results.append(df)
+        active_ids.discard(msm_id)
+
+    if dfs_results:
+        df_results = pd.concat(dfs_results, ignore_index=True)
+        name = combo_label or args.label or "results"
+        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name), location, algorithm)
+    return created_ids
+
+
+# ---------------------------------------------------------------------------
+# SSH helpers (resolver / nameserver)
+# ---------------------------------------------------------------------------
+
+def _ssh_options():
+    """Common ssh options; includes the identity file when --ssh-identity is set."""
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if SSH_IDENTITY:
+        options += ["-i", SSH_IDENTITY]
+    return options
+
+
+def check_ssh_connection(host):
+    """Fail fast with a clear message when no ssh connection can be established."""
+    cmd = ["ssh"] + _ssh_options() + [host, "true"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print("Error: could not establish an ssh connection to %s: %s" % (host, result.stderr.strip()))
+        return False
+    return True
+
+
+def ssh_run(host, command, input_text=None):
+    """Run a command on a remote host via ssh, return (returncode, stdout, stderr)."""
+    cmd = ["ssh"] + _ssh_options() + [host, command]
+    result = subprocess.run(cmd, capture_output=True, text=True, input=input_text)
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def scp_from(host, remote_path, local_path):
+    cmd = ["scp"] + _ssh_options() + ["%s:%s" % (host, remote_path), str(local_path)]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print("scp failed for %s:%s: %s" % (host, remote_path, result.stderr.strip()))
+        return False
+    return True
+
+
+def find_remote_coredns_dir(host):
+    """Find the directory of the active CoreFile on a remote host using
+    ps -ef (fallback: service coredns status)."""
+    rc, out, err = ssh_run(host, r"ps -ef | grep '[c]oredns' | grep -o '\-conf [^ ]*' | head -1")
+    conf = ""
+    if rc == 0 and out:
+        conf = out.split()[-1] if out.split() else ""
+    if not conf:
+        rc, out, err = ssh_run(host, "pid=$(pidof coredns | awk '{print $1}'); "
+                                     "[ -n \"$pid\" ] && tr '\\0' ' ' < /proc/$pid/cmdline")
+        if rc == 0 and "-conf" in out:
+            conf = out.split("-conf")[1].split()[0]
+    if not conf:
+        return None
+    return os.path.dirname(conf), os.path.basename(conf)
+
+
+def fetch_remote_corefile(host, dest_dir, tag):
+    """Download the active CoreFile and the settings json (config.json) of a
+    remote coredns into dest_dir, renamed to indicate the origin."""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    found = find_remote_coredns_dir(host)
+    if found is None:
+        print("Could not determine active CoreFile on %s" % host)
+        return False
+    remote_dir, corefile_name = found
+    ok = True
+    ok &= scp_from(host, os.path.join(remote_dir, corefile_name),
+                   dest_dir / ("Corefile.%s" % tag))
+    rc, out, err = ssh_run(host, "ls %s/*.json 2>/dev/null | head -1" % remote_dir)
+    if rc == 0 and out:
+        ok &= scp_from(host, out, dest_dir / ("config.%s.json" % tag))
+    return ok
+
+
+def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-process.sh",
+                         fallback_script="monitor-v2.sh",
+                         monitor_dir="~/pqc-coredns/testbed/scripts"):
+    """Start the monitoring script on a remote host in the background.
+    monitor-process.sh asks for confirmation, so feed it 'y'."""
+    found = find_remote_coredns_dir(host)
+    conf_dir = found[0] if found else "/opt/coredns"
+    pcap_flag = "-p" if pcap else ""
+    cmd = ("nohup bash %s/%s coredns -r -i %d -c %s %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
+           % (monitor_dir, script, interval, conf_dir, pcap_flag, label, label))
+    rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd)
+    if rc != 0 or not out:
+        print("monitor-process.sh failed on %s (%s), trying fallback %s" % (host, err, fallback_script))
+        cmd = ("nohup bash %s/%s -c %s -i %d %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
+               % (monitor_dir, fallback_script, conf_dir, interval, pcap_flag, label, label))
+        rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd)
+    if rc != 0 or not out:
+        print("Could not start monitoring on %s: %s" % (host, err))
+        return None
+    pid = out.splitlines()[-1].strip()
+    ssh_run(host, "echo %s > /tmp/monitor-%s.pid" % (pid, label))
+    print("Monitoring started on %s (pid %s)" % (host, pid))
+    return pid
+
+
+def stop_remote_monitor(host, label):
+    rc, out, err = ssh_run(host, "pid=$(cat /tmp/monitor-%s.pid 2>/dev/null); "
+                                 "[ -n \"$pid\" ] && kill -INT $pid; pkill -INT -f 'monitor-.*\\.sh.*%s' 2>/dev/null; true" % (label, label))
+    print("Monitoring stopped on %s" % host)
+
+
+def download_remote_monitor_data(host, label, dest_dir, tag):
+    """Download the newest experiment_* folder created by the monitor script."""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    found = find_remote_coredns_dir(host)
+    conf_dir = found[0] if found else "/opt/coredns"
+    rc, out, err = ssh_run(host, "ls -dt %s/experiment_%s_* 2>/dev/null | head -1" % (conf_dir, label))
+    if rc != 0 or not out:
+        print("No monitor output found on %s for label %s" % (host, label))
+        return False
+    remote_dir = out
+    rc, listing, err = ssh_run(host, "ls %s" % remote_dir)
+    ok = True
+    for f in listing.splitlines():
+        if f.strip():
+            ok &= scp_from(host, os.path.join(remote_dir, f.strip()), dest_dir / ("%s.%s" % (f.strip(), tag)))
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# description / analysis
+# ---------------------------------------------------------------------------
+
+def build_description(args, resolver_corefile=None, ns_corefile=None):
+    """Generate a description stating the algorithms, experiment settings and
+    a summary of the resolver and nameserver configuration."""
+    lines = [
+        "[Hydra DNS] PQC experiment",
+        "Algorithms: %s" % (", ".join(args.algorithms) if args.algorithms else "none"),
+        "Locations: %s" % (", ".join(args.locations) if args.locations else "none"),
+        "Domain: %s" % args.domain,
+        "Prefix: %s" % (args.prefix or "probe-id"),
+        "Mode: %s" % args.mode,
+        "Nr probes: %d" % args.nr_probes,
+    ]
+    if args.mode == "oneoff":
+        lines.append("Iterations: %d (wait=%s, per-probe=%s)" % (args.iterations, args.wait, args.per_probe))
+    else:
+        lines.append("Repeats: %d, interval: %ds, spread: %ds" % (
+            args.repeats, args.interval, args.repeat_spread or args.interval))
+    metadata = {
+        "label": args.label,
+        "algorithm": ",".join(args.algorithms),
+        "location": ",".join(args.locations),
+        "domain": args.domain,
+        "mode": args.mode,
+        "nr_probes": args.nr_probes,
+    }
+    if resolver_corefile:
+        lines.append("Resolver CoreFile (%s):" % resolver_corefile)
+        lines.extend("  " + l for l in Path(resolver_corefile).read_text().splitlines() if l.strip() and not l.startswith("#"))
+    if ns_corefile:
+        lines.append("Nameserver CoreFile (%s):" % ns_corefile)
+        lines.extend("  " + l for l in Path(ns_corefile).read_text().splitlines() if l.strip() and not l.startswith("#"))
+    return "\n".join(lines), metadata
+
+
+def run_analysis(output_dir, label, analyze_script, plot_script):
+    """Run analyze.py and plot.py on the collected results immediately."""
+    if analyze_script and Path(analyze_script).exists():
+        subprocess.run(["python3", analyze_script, label, "--dir", str(output_dir),
+                        "--csv", str(Path(output_dir) / "results.csv")], check=False)
+    results_csv = Path(output_dir) / "results.csv"
+    if plot_script and Path(plot_script).exists() and results_csv.exists():
+        subprocess.run(["python3", plot_script, str(results_csv),
+                        "--outdir", str(Path(output_dir) / "plots")], check=False)
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Executes PQC experiments on RIPE Atlas")
+    parser.add_argument("--algorithms", type=str, default="", help="Comma-separated list of algorithms (may be empty)")
+    parser.add_argument("--locations", type=str, default="", help="Comma-separated list of locations (may be empty)")
+    parser.add_argument("--domain", default="hydra-dns", help="Base domain (default: hydra-dns)")
+    parser.add_argument("--prefix", default="", help="Query prefix (default: probe id)")
+    parser.add_argument("-r", "--resolver", default="16.50.166.15", help="DNS resolver IP or hostname (default: 16.50.166.15)")
+    parser.add_argument("-p", "--port", type=int, default=53, help="Resolver port (default: 53)")
+    parser.add_argument("-l", "--label", required=True, help="Label for the measurements/files")
+    parser.add_argument("--spread", type=int, default=60, help="Seconds to spread combination starts over (default: 60)")
+    parser.add_argument("--mode", choices=["oneoff", "recurring"], default="oneoff", help="Measurement mode (default: oneoff)")
+    parser.add_argument("--iterations", type=int, default=10, help="oneoff: nr of consecutive measurements (default: 10)")
+    parser.add_argument("--wait", action="store_true", help="Wait for a measurement to finish before starting the next (default: False)")
+    parser.add_argument("--per-probe", action="store_true", help="Create one measurement per probe (default: False)")
+    parser.add_argument("--repeats", type=int, default=1, help="recurring: nr of repeats, end = start + interval*repeats (default: 1)")
+    parser.add_argument("--interval", type=int, default=120, help="recurring: interval in seconds (default: 120)")
+    parser.add_argument("--repeat-spread", type=int, default=None, help="recurring: spread in seconds (default: same as interval)")
+    parser.add_argument("--nr-probes", type=int, default=5, help="Number of probes (max 1000, default: 5)")
+    parser.add_argument("--probe-location", default="WW", help="WW, region (e.g. South-East) or comma-separated country codes (default: WW)")
+    parser.add_argument("--reuse-id", type=int, default=0, help="Reuse probes from this measurement id (default: 0)")
+    parser.add_argument("--probes", type=str, default="", help="Comma-separated list of probe ids")
+    parser.add_argument("--max-active", type=int, default=MAX_ACTIVE_MEASUREMENTS, help="Max active measurements at a time (default: 20)")
+    parser.add_argument("--timeout", type=int, default=7200, help="Max seconds to wait for results per measurement (default: 7200)")
+    parser.add_argument("--poll-interval", type=int, default=30, help="Seconds between status/result polls (default: 30)")
+    parser.add_argument("-d", "--description", default="[Hydra DNS]", help="Base description")
+    parser.add_argument("--output-dir", default=".", help="Directory for results and downloaded data (default: cwd)")
+    parser.add_argument("--resolver-ssh", default="", help="SSH host of our resolver (enables CoreFile fetch + monitoring)")
+    parser.add_argument("--nameserver-ssh", default="", help="SSH host of our nameserver, e.g. hydra-dns.au (optional)")
+    parser.add_argument("--no-monitor", action="store_true", help="Do not start/stop remote monitoring")
+    parser.add_argument("--monitor-script", default="monitor-process.sh", help="Monitoring script on the remote host")
+    parser.add_argument("--monitor-fallback", default="monitor-v2.sh", help="Fallback monitoring script (system-wide)")
+    parser.add_argument("--monitor-interval", type=int, default=1, help="Monitoring sample interval in seconds (default: 1)")
+    parser.add_argument("--no-pcap", action="store_true", help="Do not capture a pcap while monitoring")
+    parser.add_argument("--analyze", action="store_true", help="Run analyze.py/plot.py immediately after the experiment")
+    parser.add_argument("--analyze-script", default="analyze.py", help="Path to analyze.py")
+    parser.add_argument("--plot-script", default="plot.py", help="Path to plot.py")
+    parser.add_argument("--ssh-identity", default="", help="Private key file used for ssh/scp (default: ssh agent/config)")
+    parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
+    args = parser.parse_args()
+    args.algorithms = [a.strip() for a in args.algorithms.split(",") if a.strip()]
+    args.locations = [l.strip() for l in args.locations.split(",") if l.strip()]
+    args.probe_list = [int(x.strip()) for x in args.probes.split(",") if x.strip()] if args.probes else []
+    global SSH_IDENTITY
+    SSH_IDENTITY = args.ssh_identity or None
+    if args.nr_probes > 1000:
+        parser.error("--nr-probes must be 1000 or less")
+    if args.max_active > MAX_ACTIVE_MEASUREMENTS:
+        parser.error("--max-active must be %d or less" % MAX_ACTIVE_MEASUREMENTS)
+    if args.mode == "recurring" and args.repeat_spread is None:
+        args.repeat_spread = args.interval
+    return args
+
 
 def main():
+    args = parse_args()
 
-    parser = argparse.ArgumentParser(description="Executes Experiments for Hydra DNS on RIPE Atlas")
-
-    # Required arguments
-    parser.add_argument("-r", "--resolver", required=True, help="DNS resolver IP or hostname")
-    parser.add_argument("-p", "--port", type=int, default=53, help="Port number (default: 53)")
-    parser.add_argument("-l", "--label", required=True, help="Label for the query")
-    parser.add_argument("-a", "--algorithm", required=True, help="Algorithm to use")
-    parser.add_argument("-s", "--strategy", required=True, help="Strategy to use")
-
-    # Optional arguments
-    parser.add_argument("-d", "--description", help="Description for the query (default: [Hydra DNS])", default="[Hydra DNS]")
-    parser.add_argument("-c", "--country", help="Country code (default: WW)", default="WW")
-    parser.add_argument("-w", "--wait", action="store_true", help="Indicates if we should wait for measurements or not (default: False)")
-    parser.add_argument("-n", "--nr_sources", type=int, help="Number of sources (default: 5)", default=5)
-    parser.add_argument("-q", "--nr_queries", type=int, help="Number of queries (default: 20)", default=20)
-    parser.add_argument("-f", "--frequency", type=int, help="Frequency in seconds (default: 0)", default=0)
-    parser.add_argument("--spread", type=int, help="Spread in seconds (must be > 1 and < frequency)", default=None)
-    parser.add_argument("--repeat", type=int, help="Number of repetitions (calculates end_date as start_date + (frequency * repeat))", default=None)
-    parser.add_argument("--reuse_id", type=int, help="Reuses probes from this measurement (default: 0)", default=0)
-    parser.add_argument("--probes", type=str, help='Comma-separated list of Probe IDs to use')
-    parser.add_argument("--start_date", help="Start date (default: now)", default=datetime.now().isoformat())
-    parser.add_argument("--end_date", help="End date (default: now + 1 day)", default=None)
-    parser.add_argument("--domain", help="Domain to query")
-
-    args = parser.parse_args()
-    if not hasattr(args, 'domain') or args.domain is None:
-        args.domain = "test.%s-%s.test" % (args.algorithm.lower().replace("_", "-"), args.label.lower().replace("_", "-"))
-
-    # Validate and calculate spread and repeat
-    if args.spread is not None:
-        if args.spread <= 1:
-            parser.error("--spread must be greater than 1")
-        if args.frequency <= args.spread:
-            parser.error("--spread must be less than --frequency")
-    
-    # Calculate end_date if repeat is provided
-    if args.repeat is not None:
-        if args.frequency <= 0:
-            parser.error("--repeat requires --frequency to be greater than 0")
-        start_date = datetime.fromisoformat(args.start_date)
-        args.end_date = (start_date + timedelta(seconds=args.frequency * args.repeat)).isoformat()
-    elif args.end_date is None:
-        args.end_date = (datetime.now() + timedelta(days=1)).isoformat()
-
-    # Print configuration
     print("Configuration:")
-    print(f"  Resolver:    {args.resolver}")
-    print(f"  Port:        {args.port}")
-    print(f"  Label:       {args.label}")
-    print(f"  Description: {args.description}")
-    print(f"  Algorithm:   {args.algorithm}")
-    print(f"  Strategy:    {args.strategy}")
-    print(f"  Domain:      {args.domain}")
-    print(f"  Country:     {args.country}")
-    print(f"  Wait for measurements to finish:        {args.wait}")
-    print(f"  Nr. Sources: {args.nr_sources}")
-    print(f"  Nr. Queries: {args.nr_queries}")
-    print(f"  Probes Measurement ID: {args.reuse_id}")
-    print(f"  Probe IDs: {args.probes}")
-    if args.frequency > 0:
-        print(f"  Frequency:   {args.frequency}")
-        print(f"  Start Date:  {args.start_date}")
-        print(f"  End Date:    {args.end_date}")
-        if args.spread is not None:
-            print(f"  Spread:      {args.spread}")
-        if args.repeat is not None:
-            print(f"  Repeat:      {args.repeat}")
+    print(f"  Resolver:     {args.resolver}:{args.port}")
+    print(f"  Domain:       {args.domain}")
+    print(f"  Algorithms:   {args.algorithms or 'none'}")
+    print(f"  Locations:    {args.locations or 'none'}")
+    print(f"  Prefix:       {args.prefix or 'probe-id'}")
+    print(f"  Mode:         {args.mode}")
+    if args.mode == "oneoff":
+        print(f"  Iterations:   {args.iterations} (wait={args.wait}, per-probe={args.per_probe})")
     else:
-        print(f"  Frequency:   One-off")
-    # Ask user to confirm
-    user_input = input("Press Y/y to confirm and run the experiment: ")
-    if user_input.lower() == 'y':
-        
-        try:
-            # resolve so that the ns can be cached
-            custom_resolver = dns.resolver.Resolver()
-            custom_resolver.nameservers = [args.resolver]
-            custom_resolver.resolve(args.domain, 'A')
-        except Exception as e:
-            print(f"  DNS Resolution failed: {e}")
-        sleep(1)
-        probe_ids = []
-        try:
-            probe_ids = [int(x.strip()) for x in args.probes.split(",")]
-        except:
-            None
-        if args.wait:
-            run_experiment_wait(
-                nr_sources=args.nr_sources,
-                nr_queries=args.nr_queries,
-                resolver=args.resolver,
-                domain=args.domain,
-                description=args.description,
-                label=args.label,
-                algorithm=args.algorithm,
-                strategy=args.strategy,
-                country=args.country,
-                reuse_probes_msm_id=args.reuse_id,
-                probes=probe_ids
-            )
+        print(f"  Repeats:      {args.repeats}, interval={args.interval}s, spread={args.repeat_spread}s")
+    print(f"  Nr probes:    {args.nr_probes} (location filter: {args.probe_location})")
+    print(f"  Spread:       {args.spread}s, max active: {args.max_active}")
+    print(f"  Output dir:   {args.output_dir}")
+
+    if not args.yes:
+        user_input = input("Press Y/y to confirm and run the experiment: ")
+        if user_input.lower() != 'y':
+            print("Experiment cancelled by user")
+            return
+
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    out_dir = Path(args.output_dir) / ("%s-%s" % (args.label, timestamp))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # fail fast if an ssh host cannot be reached
+    for host in [h for h in [args.resolver_ssh, args.nameserver_ssh] if h]:
+        if not check_ssh_connection(host):
+            return
+
+    # probe ids are needed for per-probe mode and probe-id prefixes
+    probe_ids = []
+    if args.per_probe or not args.prefix:
+        if args.probe_list:
+            probe_ids = args.probe_list
+        elif args.reuse_id > 0:
+            measurement = get_measurement(args.reuse_id)
+            probe_ids = [p if isinstance(p, int) else p.get("id") for p in (measurement or {}).get("probes", [])]
+            probe_ids = [p for p in probe_ids if p]
+            if len(probe_ids) > args.nr_probes:
+                probe_ids = probe_ids[:args.nr_probes]
         else:
-            run_experiment(
-                nr_sources=args.nr_sources,
-                nr_queries=args.nr_queries,
-                resolver=args.resolver,
-                domain=args.domain,
-                description=args.description,
-                label=args.label,
-                algorithm=args.algorithm,
-                strategy=args.strategy,
-                country=args.country,
-                reuse_probes_msm_id=args.reuse_id,
-                probes=probe_ids
-            )
-    else:
-        print("Experiment cancelled by user")
+            probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
+        print("Selected probe ids: %s" % (probe_ids,))
+
+    # fetch CoreFiles from resolver / nameserver
+    resolver_corefile = None
+    ns_corefile = None
+    if args.resolver_ssh:
+        if fetch_remote_corefile(args.resolver_ssh, out_dir, "resolver"):
+            resolver_corefile = str(out_dir / "Corefile.resolver")
+    if args.nameserver_ssh:
+        if fetch_remote_corefile(args.nameserver_ssh, out_dir, "nameserver"):
+            ns_corefile = str(out_dir / "Corefile.nameserver")
+
+    description, metadata = build_description(args, resolver_corefile, ns_corefile)
+    metadata["measurements"] = []
+    (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
+    print(description)
+
+    # start monitoring
+    if not args.no_monitor:
+        if args.resolver_ssh:
+            start_remote_monitor(args.resolver_ssh, args.label, interval=args.monitor_interval,
+                                 pcap=not args.no_pcap, script=args.monitor_script,
+                                 fallback_script=args.monitor_fallback)
+        if args.nameserver_ssh:
+            start_remote_monitor(args.nameserver_ssh, args.label, interval=args.monitor_interval,
+                                 pcap=not args.no_pcap, script=args.monitor_script,
+                                 fallback_script=args.monitor_fallback)
+
+    # run all combinations sequentially
+    active_ids = set()
+    all_ids = []
+    combinations = [(a, l) for a in (args.algorithms or [""]) for l in (args.locations or [""])]
+    if not args.algorithms and not args.locations:
+        combinations = [("", "")]
+    for index, (algorithm, location) in enumerate(combinations):
+        if index > 0 and args.spread > 0:
+            print("Spreading combination starts over %ds..." % args.spread)
+            time.sleep(args.spread)
+        print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
+            index + 1, len(combinations), algorithm or "none", location or "none"))
+        ids = run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids)
+        all_ids.extend(ids)
+        metadata["measurements"].extend(ids)
+        (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
+
+    # verify everything is done and collect all ripe results
+    print("Verifying that all measurements are finished...")
+    for msm_id in all_ids:
+        wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
+    dfs = []
+    for msm_id in all_ids:
+        expected = get_assigned_probe_count(msm_id)
+        df = wait_for_results(msm_id, label=args.label, expected_results=expected,
+                              timeout=args.timeout, poll_interval=args.poll_interval)
+        if df is not None:
+            dfs.append(df)
+    if dfs:
+        df_results = pd.concat(dfs, ignore_index=True)
+        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "")
+    if all_ids:
+        df_measurements = get_measurements_with_metadata(all_ids, args.label)
+        if df_measurements is not None:
+            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "")
+
+    # stop monitoring and download the data
+    if not args.no_monitor:
+        if args.resolver_ssh:
+            stop_remote_monitor(args.resolver_ssh, args.label)
+            download_remote_monitor_data(args.resolver_ssh, args.label, out_dir / "Resolver", "resolver")
+        if args.nameserver_ssh:
+            stop_remote_monitor(args.nameserver_ssh, args.label)
+            download_remote_monitor_data(args.nameserver_ssh, args.label, out_dir / "NS", "nameserver")
+
+    print("Experiment finished. Results in %s (measurement ids: %s)" % (out_dir, all_ids))
+
+    if args.analyze:
+        script_dir = Path(__file__).resolve().parent
+        run_analysis(out_dir, args.label,
+                     str(script_dir / args.analyze_script), str(script_dir / args.plot_script))
+
 
 if __name__ == "__main__":
     main()
