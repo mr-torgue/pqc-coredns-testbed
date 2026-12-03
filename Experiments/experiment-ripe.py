@@ -40,7 +40,7 @@ import json
 import time
 import argparse
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import dns.resolver
@@ -329,9 +329,15 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
     use_probe_macro = not args.prefix
     if args.mode == "recurring":
         # a single measurement whose start/end are calculated from the repeats
-        start_time = datetime.now()
+        # NOTE: cousteau converts times with calendar.timegm(), i.e. as UTC,
+        # so compute them in UTC explicitly (a local-time datetime would be
+        # sent shifted by its UTC offset)
+        start_time = datetime.now(timezone.utc).replace(tzinfo=None)
         stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
         spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+        print("Recurring measurement window (UTC): start=%s stop=%s (local: %s -> %s)" % (
+            start_time.isoformat(), stop_time.isoformat(),
+            start_time.astimezone().isoformat(), stop_time.astimezone().isoformat()))
         domain = build_query_name(args.domain, prefix=args.prefix,
                                   algorithm=algorithm, location=location,
                                   use_probe_macro=use_probe_macro)
