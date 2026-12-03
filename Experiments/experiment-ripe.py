@@ -138,30 +138,42 @@ def get_assigned_probes(msm_id):
     return [p if isinstance(p, int) else p.get("id") for p in probes]
 
 
-def print_assigned_probes(msm_id, requested=None, timeout=30, poll_interval=5):
-    """Print the probes Atlas assigned to a measurement and verify the count.
+def print_assigned_probes(msm_id, requested=None, timeout=60, poll_interval=5):
+    """Print the probes Atlas assigned to a measurement.
 
-    probes_count is set as soon as the measurement is created; the concrete
-    probe id list is populated asynchronously, so only wait briefly for it."""
+    Probe assignment is asynchronous: probes_count / the probe id list may
+    still be 0 right after creation even though probes get selected, so this
+    is informational only -- the reliable verification happens on the results
+    (see verify_result_probes)."""
     deadline = time.time() + timeout
-    ids, count, fetched = [], 0, False
+    ids, count = [], 0
     while time.time() < deadline:
         measurement = get_measurement(msm_id)
-        if measurement is None:
-            time.sleep(poll_interval)
-            continue
-        fetched = True
-        ids = [p if isinstance(p, int) else p.get("id") for p in measurement.get("probes", [])]
-        count = int(measurement.get("probes_count") or 0) or len(ids)
-        if ids and (requested is None or count >= requested):
-            break
+        if measurement is not None:
+            ids = [p if isinstance(p, int) else p.get("id") for p in measurement.get("probes", [])]
+            count = int(measurement.get("probes_count") or 0) or len(ids)
+            if ids and (requested is None or count >= requested):
+                break
         time.sleep(poll_interval)
-    print("Measurement %s selected %d probes (requested %s): %s" % (
+    print("Measurement %s: %d probes assigned so far (requested %s): %s" % (
         msm_id, count, requested, ids if ids else "id list still pending"))
-    if fetched and requested is not None and count < requested:
-        raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
-                           % (msm_id, count, requested))
     return ids
+
+
+def verify_result_probes(df, requested, msm_id):
+    """Verify on the actual results that the expected number of distinct
+    probes reported (ground truth; creation-time counts are async)."""
+    if df is None or requested is None:
+        return
+    if "prb_id" in getattr(df, "columns", []):
+        n = int(df["prb_id"].nunique())
+    else:
+        n = 0
+    if n >= requested:
+        print("Probe check OK for measurement %s: %d/%d probes reported" % (msm_id, n, requested))
+    else:
+        print("WARNING: measurement %s: only %d/%d requested probes reported results"
+              % (msm_id, n, requested))
 
 
 def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=None):
@@ -292,6 +304,7 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
     """
     combo_label = "-".join(part for part in [algorithm, location] if part)
     created_ids = []
+    requested = sum(int(getattr(s, "requested", 0) or 0) for s in sources)
     description = '%s {"label": "%s", "algorithm": "%s", "strategy": "%s"}' % (
         args.description, args.label, algorithm, location)
 
@@ -364,6 +377,7 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
         wait_for_measurement_finished(msm_id, timeout=args.timeout, poll_interval=args.poll_interval)
         df = wait_and_collect(msm_id, args.label, algorithm, location,
                               args.timeout, args.poll_interval)
+        verify_result_probes(df, requested, msm_id)
         if df is not None:
             dfs_results.append(df)
         active_ids.discard(msm_id)
