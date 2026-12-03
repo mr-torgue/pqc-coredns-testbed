@@ -54,6 +54,7 @@ from ripe.atlas.cousteau import (
 )
 
 from get_ripe_results import (
+  get_measurement,
   get_assigned_probe_count,
   is_measurement_finished,
   wait_for_measurement_finished,
@@ -116,6 +117,27 @@ def uses_macros(query_name):
 # ---------------------------------------------------------------------------
 # probe selection
 # ---------------------------------------------------------------------------
+
+def describe_sources(sources):
+    """Human-readable description of the probe sources (filter)."""
+    lines = []
+    for s in sources:
+        tags = getattr(s, "tags", None) or {}
+        tag_str = "include=%s exclude=%s" % (tags.get("include", []), tags.get("exclude", []))
+        lines.append("type=%s value=%s requested=%s tags: %s" % (
+            getattr(s, "type", "?"), getattr(s, "value", "?"),
+            getattr(s, "requested", "?"), tag_str))
+    return lines
+
+
+def print_assigned_probes(msm_id):
+    """Print the probe ids Atlas assigned to a measurement."""
+    measurement = get_measurement(msm_id)
+    probes = (measurement or {}).get("probes", [])
+    if probes:
+        ids = [p if isinstance(p, int) else p.get("id") for p in probes]
+        print("Measurement %s uses probes: %s" % (msm_id, ids))
+
 
 def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=None):
     """Build the list of AtlasSource objects (order of preference: explicit
@@ -187,6 +209,8 @@ def create_measurement(definitions, sources, is_oneoff=True, start_time=None, st
     if is_success:
         ids = response["measurements"]
         print("Created measurement(s) %s" % (ids,))
+        for msm_id in ids:
+            print_assigned_probes(msm_id)
         return ids
     print("Request failed: %s" % (response,))
     return None
@@ -532,6 +556,26 @@ def parse_args():
     return args
 
 
+def preview_domains(args):
+    """All query names that will be tested, per combination."""
+    combinations = [(a, l) for a in (args.algorithms or [""]) for l in (args.locations or [""])]
+    if not args.algorithms and not args.locations:
+        combinations = [("", "")]
+    use_probe_macro = not args.prefix
+    preview = []
+    for algorithm, location in combinations:
+        if args.mode == "recurring":
+            names = [build_query_name(args.domain, prefix=args.prefix, algorithm=algorithm,
+                                      location=location, use_probe_macro=use_probe_macro)]
+        else:
+            names = [build_query_name(args.domain, prefix=args.prefix, algorithm=algorithm,
+                                      location=location, iteration=i,
+                                      use_probe_macro=use_probe_macro)
+                     for i in range(1, args.iterations + 1)]
+        preview.append(((algorithm, location), names))
+    return preview
+
+
 def main():
     args = parse_args()
 
@@ -549,6 +593,11 @@ def main():
     print(f"  Nr probes:    {args.nr_probes} (location filter: {args.probe_location})")
     print(f"  Spread:       {args.spread}s, max active: {args.max_active}")
     print(f"  Output dir:   {args.output_dir}")
+    print("  Query names that will be tested:")
+    for (algorithm, location), names in preview_domains(args):
+        print("    [%s%s] %d name(s), e.g. %s" % (
+            algorithm or "no-algorithm", "-" + location if location else "",
+            len(names), ", ".join(names[:3]) + (" ..." if len(names) > 3 else "")))
 
     if not args.yes:
         user_input = input("Press Y/y to confirm and run the experiment: ")
@@ -569,7 +618,9 @@ def main():
     # location/tag filters, so no client-side probe selection is needed
     sources = build_sources(args.nr_probes, probe_location=args.probe_location,
                             reuse_id=args.reuse_id, probes=args.probe_list)
-    print("Probe sources: %s" % ([s.kwargs for s in sources],))
+    print("Probe source filter:")
+    for line in describe_sources(sources):
+        print("  " + line)
 
     # fetch CoreFiles from resolver / nameserver
     resolver_corefile = None
