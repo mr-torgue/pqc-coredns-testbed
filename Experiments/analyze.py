@@ -231,8 +231,8 @@ def parse_mem_log(directory):
             top5_avg = statistics.mean(sorted_values[:5]) if len(sorted_values) >= 5 else overall_avg
 
             return {
-                "avg_mem_usage": overall_avg,
-                "top5_avg_mem_usage": top5_avg,
+                "avg_mem_usage": round(overall_avg, 2),
+                "top5_avg_mem_usage": round(top5_avg, 2),
                 "mem_values": mem_values
             }
     except Exception as e:
@@ -273,8 +273,8 @@ def parse_net_log(directory):
                     # Average:        IFACE   rxpck/s   txpck/s    rxkB/s    txkB/s   rxcmp/s   txcmp/s  rxmcst/s   %ifutil
                     # Average:         ens5     44.53     44.60     13.96      9.36      0.00      0.00      0.00      0.00
                     if len(parts) >= 10:
-                        rx = float(parts[4])  # rxkB/s
-                        tx = float(parts[5])  # txkB/s
+                        rx = round(float(parts[4]), 2)  # rxkB/s
+                        tx = round(float(parts[5]), 2)  # txkB/s
                         return f"{rx}/{tx}"
     except Exception as e:
         print(f"Error reading network log file {net_file}: {e}")
