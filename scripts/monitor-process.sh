@@ -220,7 +220,7 @@ while [ "$COUNT" -eq 0 ] || [ "$n" -lt "$COUNT" ]; do
 
     line=$(awk -v t="$(date +%T)" -v dc=$((cpu - prev_cpu)) -v hz="$HZ" -v s="$INTERVAL" \
         -v m="$mem" -v rx=$((rx - prev_rx)) -v tx=$((tx - prev_tx)) \
-        'BEGIN { printf "%-8s %5.1f%% %8.1fMB %8.0fkB/s %8.0fkB/s",
+        'BEGIN { printf "%-8s %5.2f%% %8.2fMB %8.1fkB/s %8.1fkB/s",
                  t, dc * 100 / (hz * s), m / 1024, rx / s / 1024, tx / s / 1024 }')
 
     if [ -n "$CONFIG_DIR" ]; then

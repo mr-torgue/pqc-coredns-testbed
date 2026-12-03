@@ -921,6 +921,11 @@ def main():
                 dfs.append(df)
             metadata["measurements"].extend(ids)
             (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
+            if index == 0 and ids and not args.probe_list and args.reuse_id == 0:
+                # random probe selection: reuse the probes of the first
+                # combination for all following ones (msm source)
+                sources = build_sources(args.nr_probes, reuse_id=ids[0])
+                print("Reusing the probes of measurement %d for all further combinations" % ids[0])
 
         # every combination already waited for its measurements and collected
         # their results (incl. algorithm/strategy columns); combine them
