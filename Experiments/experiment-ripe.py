@@ -30,7 +30,7 @@ measurements finished stops the monitoring and downloads coredns.txt,
 cpu/mem/net logs, the pcap and the CoreFiles into --output-dir.
 
 Results are polled (not blindly waited on) via get_ripe_results and stored
-per combination as CSV; afterwards analyse.py / plot.py can be run
+per combination as CSV; afterwards analyze.py / plot.py can be run
 immediately with --analyze.
 """
 
@@ -69,6 +69,9 @@ from get_ripe_results import (
 
 load_dotenv()
 ATLAS_API_KEY = os.getenv("ATLAS_API_KEY")
+
+# optional private key used for all ssh/scp calls (set via --ssh-identity)
+SSH_IDENTITY = None
 
 MAX_ACTIVE_MEASUREMENTS = 20
 DEFAULT_PROBE_TAGS = {
@@ -329,15 +332,33 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
 # SSH helpers (resolver / nameserver)
 # ---------------------------------------------------------------------------
 
+def _ssh_options():
+    """Common ssh options; includes the identity file when --ssh-identity is set."""
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    if SSH_IDENTITY:
+        options += ["-i", SSH_IDENTITY]
+    return options
+
+
+def check_ssh_connection(host):
+    """Fail fast with a clear message when no ssh connection can be established."""
+    cmd = ["ssh"] + _ssh_options() + [host, "true"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print("Error: could not establish an ssh connection to %s: %s" % (host, result.stderr.strip()))
+        return False
+    return True
+
+
 def ssh_run(host, command, input_text=None):
-    """Run a command on a remote host via ssh, return (returncode, stdout)."""
-    cmd = ["ssh", "-o", "BatchMode=yes", host, command]
+    """Run a command on a remote host via ssh, return (returncode, stdout, stderr)."""
+    cmd = ["ssh"] + _ssh_options() + [host, command]
     result = subprocess.run(cmd, capture_output=True, text=True, input=input_text)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
 def scp_from(host, remote_path, local_path):
-    cmd = ["scp", "-o", "BatchMode=yes", "%s:%s" % (host, remote_path), str(local_path)]
+    cmd = ["scp"] + _ssh_options() + ["%s:%s" % (host, remote_path), str(local_path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print("scp failed for %s:%s: %s" % (host, remote_path, result.stderr.strip()))
@@ -382,7 +403,8 @@ def fetch_remote_corefile(host, dest_dir, tag):
 
 
 def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-process.sh",
-                         fallback_script="monitor-v2.sh", monitor_dir="/opt/monitor"):
+                         fallback_script="monitor-v2.sh",
+                         monitor_dir="~/pqc-coredns/testbed/scripts"):
     """Start the monitoring script on a remote host in the background.
     monitor-process.sh asks for confirmation, so feed it 'y'."""
     found = find_remote_coredns_dir(host)
@@ -468,10 +490,10 @@ def build_description(args, resolver_corefile=None, ns_corefile=None):
     return "\n".join(lines), metadata
 
 
-def run_analysis(output_dir, label, analyse_script, plot_script):
-    """Run analyse.py and plot.py on the collected results immediately."""
-    if analyse_script and Path(analyse_script).exists():
-        subprocess.run(["python3", analyse_script, label, "--dir", str(output_dir),
+def run_analysis(output_dir, label, analyze_script, plot_script):
+    """Run analyze.py and plot.py on the collected results immediately."""
+    if analyze_script and Path(analyze_script).exists():
+        subprocess.run(["python3", analyze_script, label, "--dir", str(output_dir),
                         "--csv", str(Path(output_dir) / "results.csv")], check=False)
     results_csv = Path(output_dir) / "results.csv"
     if plot_script and Path(plot_script).exists() and results_csv.exists():
@@ -516,14 +538,17 @@ def parse_args():
     parser.add_argument("--monitor-fallback", default="monitor-v2.sh", help="Fallback monitoring script (system-wide)")
     parser.add_argument("--monitor-interval", type=int, default=1, help="Monitoring sample interval in seconds (default: 1)")
     parser.add_argument("--no-pcap", action="store_true", help="Do not capture a pcap while monitoring")
-    parser.add_argument("--analyze", action="store_true", help="Run analyse.py/plot.py immediately after the experiment")
-    parser.add_argument("--analyse-script", default="07-08-2026/analyse.py", help="Path to analyse.py")
-    parser.add_argument("--plot-script", default="07-08-2026/plot.py", help="Path to plot.py")
+    parser.add_argument("--analyze", action="store_true", help="Run analyze.py/plot.py immediately after the experiment")
+    parser.add_argument("--analyze-script", default="analyze.py", help="Path to analyze.py")
+    parser.add_argument("--plot-script", default="plot.py", help="Path to plot.py")
+    parser.add_argument("--ssh-identity", default="", help="Private key file used for ssh/scp (default: ssh agent/config)")
     parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
     args.algorithms = [a.strip() for a in args.algorithms.split(",") if a.strip()]
     args.locations = [l.strip() for l in args.locations.split(",") if l.strip()]
     args.probe_list = [int(x.strip()) for x in args.probes.split(",") if x.strip()] if args.probes else []
+    global SSH_IDENTITY
+    SSH_IDENTITY = args.ssh_identity or None
     if args.nr_probes > 1000:
         parser.error("--nr-probes must be 1000 or less")
     if args.max_active > MAX_ACTIVE_MEASUREMENTS:
@@ -560,6 +585,11 @@ def main():
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     out_dir = Path(args.output_dir) / ("%s-%s" % (args.label, timestamp))
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # fail fast if an ssh host cannot be reached
+    for host in [h for h in [args.resolver_ssh, args.nameserver_ssh] if h]:
+        if not check_ssh_connection(host):
+            return
 
     # probe ids are needed for per-probe mode and probe-id prefixes
     probe_ids = []
@@ -652,7 +682,7 @@ def main():
     if args.analyze:
         script_dir = Path(__file__).resolve().parent
         run_analysis(out_dir, args.label,
-                     str(script_dir / args.analyse_script), str(script_dir / args.plot_script))
+                     str(script_dir / args.analyze_script), str(script_dir / args.plot_script))
 
 
 if __name__ == "__main__":
