@@ -86,16 +86,22 @@ KNOWN_AREAS = {"WW", "North-West", "North-East", "South-West", "South-East"}
 # query name construction
 # ---------------------------------------------------------------------------
 
-def build_query_name(domain, prefix="", algorithm="", location="", iteration=None, probe_id=None):
+def build_query_name(domain, prefix="", algorithm="", location="", iteration=None,
+                     probe_id=None, use_probe_macro=False):
     """Build [prefix][iteration].[algorithm]-[location].[domain].
 
-    - prefix defaults to the probe id when not given (per-probe mode)
+    - prefix defaults to the $p macro (probe id, needs use_macros=True on the
+      measurement) when not given and use_probe_macro is set, or to the
+      concrete probe id in per-probe mode
     - iteration appends a consecutive number to the prefix: test -> test3
     - the [algorithm]-[location] middle part is omitted if both are empty
     """
     label = prefix
-    if not label and probe_id is not None:
-        label = str(probe_id)
+    if not label:
+        if probe_id is not None:
+            label = str(probe_id)
+        elif use_probe_macro:
+            label = "$p"
     if iteration is not None:
         label = "%s%d" % (label, iteration)
     middle = "-".join(part for part in [algorithm, location] if part)
@@ -103,6 +109,11 @@ def build_query_name(domain, prefix="", algorithm="", location="", iteration=Non
     if not labels:
         return domain
     return "%s.%s" % (".".join(labels), domain)
+
+
+def uses_macros(query_name):
+    """True when the query name contains an Atlas macro ($p/$r/$t)."""
+    return any(macro in query_name for macro in ("$p", "$r", "$t"))
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +206,7 @@ def select_random_probe_ids(nr_probes, probe_location="WW", tags=None):
 # ---------------------------------------------------------------------------
 
 def build_dns_definition(domain, resolver, description, port=53,
-                         interval=None, spread=None):
+                         interval=None, spread=None, use_macros=False):
     kwargs = dict(
         af=4,
         description=description,
@@ -213,6 +224,8 @@ def build_dns_definition(domain, resolver, description, port=53,
         kwargs["interval"] = interval
     if spread is not None:
         kwargs["spread"] = spread
+    if use_macros:
+        kwargs["use_macros"] = True
     return Dns(**kwargs)
 
 
@@ -263,21 +276,18 @@ def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval)
                             timeout=timeout, poll_interval=poll_interval)
 
 
-def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids):
+def run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids):
     """Run all measurements for one algorithm x location combination.
 
-    Combinations are executed sequentially by the caller; within a
-    combination at most args.max_active measurements run at the same time.
-    Returns the list of measurement ids created for this combination.
+    `sources` are built once by the caller (build_sources) and reused for
+    every combination. Combinations are executed sequentially by the caller;
+    within a combination at most args.max_active measurements run at the same
+    time. Returns the list of measurement ids created for this combination.
     """
     combo_label = "-".join(part for part in [algorithm, location] if part)
     created_ids = []
-
-    def make_sources_for(probe_subset):
-        if probe_subset is not None:
-            return build_sources(len(probe_subset), probes=probe_subset)
-        return build_sources(args.nr_probes, probe_location=args.probe_location,
-                             reuse_id=args.reuse_id, probes=args.probe_list)
+    description = '%s {"label": "%s", "algorithm": "%s", "strategy": "%s"}' % (
+        args.description, args.label, algorithm, location)
 
     def wait_for_active_slot():
         """Block until fewer than max_active measurements are unfinished."""
@@ -288,13 +298,14 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
             if len(active_ids) >= args.max_active:
                 time.sleep(args.poll_interval)
 
-    def launch(domain, sources, is_oneoff, start_time=None, stop_time=None,
+    def launch(domain, use_sources, is_oneoff, start_time=None, stop_time=None,
                interval=None, spread=None):
         wait_for_active_slot()
-        definition = build_dns_definition(domain, args.resolver, args.description,
-                                          port=args.port, interval=interval, spread=spread)
+        definition = build_dns_definition(domain, args.resolver, description,
+                                          port=args.port, interval=interval, spread=spread,
+                                          use_macros=uses_macros(domain))
         send_test_query(args.resolver, domain, port=args.port)
-        ids = create_measurement([definition], sources, is_oneoff=is_oneoff,
+        ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
             return None
@@ -302,27 +313,34 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
         active_ids.update(ids)
         return ids[0]
 
-    if args.mode == "recurring":
-        # a single measurement whose start/end are calculated from the repeats
-        start_time = datetime.now()
-        stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
-        spread = args.repeat_spread if args.repeat_spread is not None else args.interval
-        domain = build_query_name(args.domain, prefix=args.prefix,
-                                  algorithm=algorithm, location=location)
-        launch(domain, make_sources_for(None), is_oneoff=False,
-               start_time=start_time, stop_time=stop_time,
-               interval=args.interval, spread=spread)
-    else:
-        # one-off mode: one measurement per iteration (consecutive naming)
-        groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
-        for group in groups:
-            for i in range(args.iterations):
-                probe_id = group[0] if group else None
+    # one measurement per probe when --per-probe is set (needs concrete probe
+    # ids); otherwise all measurements share the caller's sources and use the
+    # $p macro as prefix when no --prefix is given
+    groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
+    for group in groups:
+        group_sources = build_sources(1, probes=group) if group else sources
+        probe_id = group[0] if group else None
+        use_probe_macro = group is None and not args.prefix
+        if args.mode == "recurring":
+            # a single measurement whose start/end are calculated from the repeats
+            start_time = datetime.now()
+            stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
+            spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+            domain = build_query_name(args.domain, prefix=args.prefix,
+                                      algorithm=algorithm, location=location,
+                                      probe_id=probe_id, use_probe_macro=use_probe_macro)
+            launch(domain, group_sources, is_oneoff=False,
+                   start_time=start_time, stop_time=stop_time,
+                   interval=args.interval, spread=spread)
+        else:
+            # one-off mode: one measurement per iteration (consecutive naming,
+            # test1..testN)
+            for i in range(1, args.iterations + 1):
                 domain = build_query_name(args.domain, prefix=args.prefix,
                                           algorithm=algorithm, location=location,
-                                          iteration=i if args.iterations > 1 else None,
-                                          probe_id=probe_id)
-                msm_id = launch(domain, make_sources_for(group), is_oneoff=True)
+                                          iteration=i, probe_id=probe_id,
+                                          use_probe_macro=use_probe_macro)
+                msm_id = launch(domain, group_sources, is_oneoff=True)
                 if msm_id is not None and args.wait:
                     wait_for_measurement_finished(msm_id, timeout=args.timeout,
                                                   poll_interval=args.poll_interval)
@@ -341,7 +359,8 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
     if dfs_results:
         df_results = pd.concat(dfs_results, ignore_index=True)
         name = combo_label or args.label or "results"
-        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name), location, algorithm)
+        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name),
+                    location, algorithm, directory=str(out_dir))
     return created_ids
 
 
@@ -481,7 +500,7 @@ def build_description(args, resolver_corefile=None, ns_corefile=None):
         "Algorithms: %s" % (", ".join(args.algorithms) if args.algorithms else "none"),
         "Locations: %s" % (", ".join(args.locations) if args.locations else "none"),
         "Domain: %s" % args.domain,
-        "Prefix: %s" % (args.prefix or "probe-id"),
+        "Prefix: %s" % (args.prefix or "$p (probe-id macro)"),
         "Mode: %s" % args.mode,
         "Nr probes: %d" % args.nr_probes,
     ]
@@ -527,7 +546,7 @@ def parse_args():
     parser.add_argument("--algorithms", type=str, default="", help="Comma-separated list of algorithms (may be empty)")
     parser.add_argument("--locations", type=str, default="", help="Comma-separated list of locations (may be empty)")
     parser.add_argument("--domain", default="hydra-dns", help="Base domain (default: hydra-dns)")
-    parser.add_argument("--prefix", default="", help="Query prefix (default: probe id)")
+    parser.add_argument("--prefix", default="", help="Query prefix (default: $p macro = probe id)")
     parser.add_argument("-r", "--resolver", default="16.50.166.15", help="DNS resolver IP or hostname (default: 16.50.166.15)")
     parser.add_argument("-p", "--port", type=int, default=53, help="Resolver port (default: 53)")
     parser.add_argument("-l", "--label", required=True, help="Label for the measurements/files")
@@ -583,7 +602,7 @@ def main():
     print(f"  Domain:       {args.domain}")
     print(f"  Algorithms:   {args.algorithms or 'none'}")
     print(f"  Locations:    {args.locations or 'none'}")
-    print(f"  Prefix:       {args.prefix or 'probe-id'}")
+    print(f"  Prefix:       {args.prefix or '$p (probe-id macro)'}")
     print(f"  Mode:         {args.mode}")
     if args.mode == "oneoff":
         print(f"  Iterations:   {args.iterations} (wait={args.wait}, per-probe={args.per_probe})")
@@ -608,9 +627,15 @@ def main():
         if not check_ssh_connection(host):
             return
 
-    # probe ids are needed for per-probe mode and probe-id prefixes
+    # build the probe sources once; the Atlas backend applies the
+    # location/tag filters, so no client-side probe selection is needed
+    sources = build_sources(args.nr_probes, probe_location=args.probe_location,
+                            reuse_id=args.reuse_id, probes=args.probe_list)
+    print("Probe sources: %s" % ([s.kwargs for s in sources],))
+
+    # concrete probe ids are only needed for --per-probe (probe-id prefixes)
     probe_ids = []
-    if args.per_probe or not args.prefix:
+    if args.per_probe:
         if args.probe_list:
             probe_ids = args.probe_list
         elif args.reuse_id > 0:
@@ -620,7 +645,10 @@ def main():
             if len(probe_ids) > args.nr_probes:
                 probe_ids = probe_ids[:args.nr_probes]
         else:
-            probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
+            try:
+                probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
+            except RuntimeError as e:
+                print("Warning: %s; falling back to shared probe sources" % (e,))
         print("Selected probe ids: %s" % (probe_ids,))
 
     # fetch CoreFiles from resolver / nameserver
@@ -661,7 +689,7 @@ def main():
             time.sleep(args.spread)
         print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
             index + 1, len(combinations), algorithm or "none", location or "none"))
-        ids = run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids)
+        ids = run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids)
         all_ids.extend(ids)
         metadata["measurements"].extend(ids)
         (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
@@ -679,11 +707,12 @@ def main():
             dfs.append(df)
     if dfs:
         df_results = pd.concat(dfs, ignore_index=True)
-        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "")
+        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "", directory=str(out_dir))
     if all_ids:
         df_measurements = get_measurements_with_metadata(all_ids, args.label)
         if df_measurements is not None:
-            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "")
+            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "",
+                        directory=str(out_dir))
 
     # stop monitoring and download the data
     if not args.no_monitor:

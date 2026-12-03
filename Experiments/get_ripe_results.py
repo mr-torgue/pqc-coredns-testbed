@@ -8,6 +8,7 @@ measurement status and only fetches results once the measurement is finished
 
 import argparse
 import json
+import os
 import time
 import base64
 import dns.message
@@ -27,7 +28,7 @@ FINISHED_STATUSES = {"stopped", "timed out", "deleted"}
 '''
 writes the file to a CSV
 '''
-def save_to_csv(csv, timestamp, label, strategy, algorithm):
+def save_to_csv(csv, timestamp, label, strategy, algorithm, directory="."):
     filename = ""
     if label != "":
         filename = "%s%s-" % (filename, label)
@@ -36,8 +37,10 @@ def save_to_csv(csv, timestamp, label, strategy, algorithm):
     if algorithm != "":
         filename = "%s%s-" % (filename, algorithm)
     filename = "%s%s.csv" % (filename, timestamp)
-    with open(filename, 'w') as f:
+    path = os.path.join(directory, filename)
+    with open(path, 'w') as f:
         f.write(csv)
+    return path
 
 '''
 parses the description, which should be in format [Hydra DNS] {"algorithm": x, "strategy": y, "label": z}
