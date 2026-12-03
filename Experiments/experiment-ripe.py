@@ -272,8 +272,11 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
         definition = build_dns_definition(domain, args.resolver, description,
                                           port=args.port, interval=interval, spread=spread,
                                           use_macros=uses_macros(domain))
-        # warm the cache with a literal name; $p macros are not resolvable here
-        send_test_query(args.resolver, "test.%s" % args.domain, port=args.port)
+        # warm the cache with a literal name of this combination; $p macros
+        # are not resolvable here
+        warmup = build_query_name(args.domain, prefix="test", algorithm=algorithm,
+                                  location=location)
+        send_test_query(args.resolver, warmup, port=args.port)
         ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
@@ -508,7 +511,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Executes PQC experiments on RIPE Atlas")
     parser.add_argument("--algorithms", type=str, default="", help="Comma-separated list of algorithms (may be empty)")
     parser.add_argument("--locations", type=str, default="", help="Comma-separated list of locations (may be empty)")
-    parser.add_argument("--domain", default="hydra-dns", help="Base domain (default: hydra-dns)")
+    parser.add_argument("--domain", default="hydra-dns.au", help="Base domain (default: hydra-dns.au)")
     parser.add_argument("--prefix", default="", help="Query prefix (default: $p macro = probe id)")
     parser.add_argument("-r", "--resolver", default="16.50.166.15", help="DNS resolver IP or hostname (default: 16.50.166.15)")
     parser.add_argument("-p", "--port", type=int, default=53, help="Resolver port (default: 53)")
