@@ -263,21 +263,18 @@ def wait_and_collect(msm_id, label, algorithm, location, timeout, poll_interval)
                             timeout=timeout, poll_interval=poll_interval)
 
 
-def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids):
+def run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids):
     """Run all measurements for one algorithm x location combination.
 
-    Combinations are executed sequentially by the caller; within a
-    combination at most args.max_active measurements run at the same time.
-    Returns the list of measurement ids created for this combination.
+    `sources` are built once by the caller (build_sources) and reused for
+    every combination. Combinations are executed sequentially by the caller;
+    within a combination at most args.max_active measurements run at the same
+    time. Returns the list of measurement ids created for this combination.
     """
     combo_label = "-".join(part for part in [algorithm, location] if part)
     created_ids = []
-
-    def make_sources_for(probe_subset):
-        if probe_subset is not None:
-            return build_sources(len(probe_subset), probes=probe_subset)
-        return build_sources(args.nr_probes, probe_location=args.probe_location,
-                             reuse_id=args.reuse_id, probes=args.probe_list)
+    description = '%s {"label": "%s", "algorithm": "%s", "strategy": "%s"}' % (
+        args.description, args.label, algorithm, location)
 
     def wait_for_active_slot():
         """Block until fewer than max_active measurements are unfinished."""
@@ -288,13 +285,13 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
             if len(active_ids) >= args.max_active:
                 time.sleep(args.poll_interval)
 
-    def launch(domain, sources, is_oneoff, start_time=None, stop_time=None,
+    def launch(domain, use_sources, is_oneoff, start_time=None, stop_time=None,
                interval=None, spread=None):
         wait_for_active_slot()
-        definition = build_dns_definition(domain, args.resolver, args.description,
+        definition = build_dns_definition(domain, args.resolver, description,
                                           port=args.port, interval=interval, spread=spread)
         send_test_query(args.resolver, domain, port=args.port)
-        ids = create_measurement([definition], sources, is_oneoff=is_oneoff,
+        ids = create_measurement([definition], use_sources, is_oneoff=is_oneoff,
                                  start_time=start_time, stop_time=stop_time)
         if ids is None:
             return None
@@ -302,27 +299,31 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
         active_ids.update(ids)
         return ids[0]
 
-    if args.mode == "recurring":
-        # a single measurement whose start/end are calculated from the repeats
-        start_time = datetime.now()
-        stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
-        spread = args.repeat_spread if args.repeat_spread is not None else args.interval
-        domain = build_query_name(args.domain, prefix=args.prefix,
-                                  algorithm=algorithm, location=location)
-        launch(domain, make_sources_for(None), is_oneoff=False,
-               start_time=start_time, stop_time=stop_time,
-               interval=args.interval, spread=spread)
-    else:
-        # one-off mode: one measurement per iteration (consecutive naming)
-        groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
-        for group in groups:
-            for i in range(args.iterations):
-                probe_id = group[0] if group else None
+    # one measurement per probe when --per-probe is set (needs concrete probe
+    # ids); otherwise all measurements share the caller's sources
+    groups = [[p] for p in probe_ids] if args.per_probe and probe_ids else [None]
+    for group in groups:
+        group_sources = build_sources(1, probes=group) if group else sources
+        probe_id = group[0] if group else None
+        if args.mode == "recurring":
+            # a single measurement whose start/end are calculated from the repeats
+            start_time = datetime.now()
+            stop_time = start_time + timedelta(seconds=args.interval * args.repeats)
+            spread = args.repeat_spread if args.repeat_spread is not None else args.interval
+            domain = build_query_name(args.domain, prefix=args.prefix,
+                                      algorithm=algorithm, location=location,
+                                      probe_id=probe_id)
+            launch(domain, group_sources, is_oneoff=False,
+                   start_time=start_time, stop_time=stop_time,
+                   interval=args.interval, spread=spread)
+        else:
+            # one-off mode: one measurement per iteration (consecutive naming,
+            # test1..testN)
+            for i in range(1, args.iterations + 1):
                 domain = build_query_name(args.domain, prefix=args.prefix,
                                           algorithm=algorithm, location=location,
-                                          iteration=i if args.iterations > 1 else None,
-                                          probe_id=probe_id)
-                msm_id = launch(domain, make_sources_for(group), is_oneoff=True)
+                                          iteration=i, probe_id=probe_id)
+                msm_id = launch(domain, group_sources, is_oneoff=True)
                 if msm_id is not None and args.wait:
                     wait_for_measurement_finished(msm_id, timeout=args.timeout,
                                                   poll_interval=args.poll_interval)
@@ -341,7 +342,8 @@ def run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, ac
     if dfs_results:
         df_results = pd.concat(dfs_results, ignore_index=True)
         name = combo_label or args.label or "results"
-        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name), location, algorithm)
+        save_to_csv(df_results.to_csv(index=False), timestamp, "%s-%s" % (args.label, name),
+                    location, algorithm, directory=str(out_dir))
     return created_ids
 
 
@@ -608,9 +610,15 @@ def main():
         if not check_ssh_connection(host):
             return
 
-    # probe ids are needed for per-probe mode and probe-id prefixes
+    # build the probe sources once; the Atlas backend applies the
+    # location/tag filters, so no client-side probe selection is needed
+    sources = build_sources(args.nr_probes, probe_location=args.probe_location,
+                            reuse_id=args.reuse_id, probes=args.probe_list)
+    print("Probe sources: %s" % ([s.kwargs for s in sources],))
+
+    # concrete probe ids are only needed for --per-probe (probe-id prefixes)
     probe_ids = []
-    if args.per_probe or not args.prefix:
+    if args.per_probe:
         if args.probe_list:
             probe_ids = args.probe_list
         elif args.reuse_id > 0:
@@ -620,7 +628,10 @@ def main():
             if len(probe_ids) > args.nr_probes:
                 probe_ids = probe_ids[:args.nr_probes]
         else:
-            probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
+            try:
+                probe_ids = select_random_probe_ids(args.nr_probes, args.probe_location)
+            except RuntimeError as e:
+                print("Warning: %s; falling back to shared probe sources" % (e,))
         print("Selected probe ids: %s" % (probe_ids,))
 
     # fetch CoreFiles from resolver / nameserver
@@ -661,7 +672,7 @@ def main():
             time.sleep(args.spread)
         print("=== Combination %d/%d: algorithm=%s location=%s ===" % (
             index + 1, len(combinations), algorithm or "none", location or "none"))
-        ids = run_combination(algorithm, location, args, probe_ids, out_dir, timestamp, active_ids)
+        ids = run_combination(algorithm, location, args, sources, probe_ids, out_dir, timestamp, active_ids)
         all_ids.extend(ids)
         metadata["measurements"].extend(ids)
         (out_dir / ("%s-%s.json" % (args.label, timestamp))).write_text(json.dumps(metadata, indent=2))
@@ -679,11 +690,12 @@ def main():
             dfs.append(df)
     if dfs:
         df_results = pd.concat(dfs, ignore_index=True)
-        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "")
+        save_to_csv(df_results.to_csv(index=False), timestamp, args.label, "", "", directory=str(out_dir))
     if all_ids:
         df_measurements = get_measurements_with_metadata(all_ids, args.label)
         if df_measurements is not None:
-            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "")
+            save_to_csv(df_measurements.to_csv(index=False), timestamp, "measurements-%s" % args.label, "", "",
+                        directory=str(out_dir))
 
     # stop monitoring and download the data
     if not args.no_monitor:
