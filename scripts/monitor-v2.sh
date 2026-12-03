@@ -61,7 +61,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 PIDS=()
 cleanup() {
     trap - EXIT INT TERM
-    [ ${#PIDS[@]} -eq 0 ] || kill -INT "${PIDS[@]}" 2>/dev/null   # lets tcpdump write the PCAP footer
+    [ ${#PIDS[@]} -eq 0 ] || kill -TERM "${PIDS[@]}" 2>/dev/null   # lets tcpdump write the PCAP footer (TERM: background jobs ignore INT)
     sleep 1
     [ ${#PIDS[@]} -eq 0 ] || kill -KILL "${PIDS[@]}" 2>/dev/null
     wait 2>/dev/null

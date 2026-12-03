@@ -36,6 +36,7 @@ and plots via analyze_ripe.py.
 import os
 import re
 import sys
+import shlex
 import json
 import time
 import argparse
@@ -72,6 +73,10 @@ ATLAS_API_KEY = os.getenv("ATLAS_API_KEY")
 
 # optional private key used for all ssh/scp calls (set via --ssh-identity)
 SSH_IDENTITY = None
+
+# where the monitor scripts are searched on the remote hosts (first match);
+# the repository is normally checked out as ~/pqc-coredns-testbed
+DEFAULT_MONITOR_DIRS = ["~/pqc-coredns-testbed/scripts", "~/pqc-coredns/testbed/scripts"]
 
 MAX_ACTIVE_MEASUREMENTS = 20
 DEFAULT_PROBE_TAGS = {
@@ -429,7 +434,7 @@ def _ssh_options(identity=None):
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
     key = identity or SSH_IDENTITY
     if key:
-        options += ["-i", key]
+        options += ["-i", os.path.expanduser(key)]
     return options
 
 
@@ -459,20 +464,52 @@ def scp_from(host, remote_path, local_path, identity=None):
     return True
 
 
+def parse_conf_arg(args):
+    """Return the -conf value from a coredns argument list. Go flags accept
+    '-conf X', '-conf=X', '--conf X' and '--conf=X' (the systemd units in
+    this repo use -conf=/path/CoreFile)."""
+    for i, arg in enumerate(args):
+        if arg in ("-conf", "--conf"):
+            return args[i + 1] if i + 1 < len(args) else None
+        for flag in ("-conf=", "--conf="):
+            if arg.startswith(flag):
+                return arg[len(flag):]
+    return None
+
+
 def find_remote_coredns_dir(host, identity=None):
-    """Find the directory of the active CoreFile on a remote host using
-    ps -ef (fallback: service coredns status)."""
-    rc, out, err = ssh_run(host, r"ps -ef | grep '[c]oredns' | grep -o '\-conf [^ ]*' | head -1", identity=identity)
-    conf = ""
-    if rc == 0 and out:
-        conf = out.split()[-1] if out.split() else ""
-    if not conf:
-        rc, out, err = ssh_run(host, "pid=$(pidof coredns | awk '{print $1}'); "
-                                     "[ -n \"$pid\" ] && tr '\\0' ' ' < /proc/$pid/cmdline", identity=identity)
-        if rc == 0 and "-conf" in out:
-            conf = out.split("-conf")[1].split()[0]
-    if not conf:
+    """Find the directory and file name of the CoreFile the running coredns
+    uses, from /proc/<pid>/cmdline (+ cwd for a relative path).
+    Returns (dir, file) or None."""
+    rc, out, err = ssh_run(host, "for pid in $(pgrep -x coredns); do "
+                                 "echo \"PID $pid\"; "
+                                 "echo \"CWD $(readlink /proc/$pid/cwd 2>/dev/null || sudo -n readlink /proc/$pid/cwd 2>/dev/null)\"; "
+                                 "tr '\\0' '\\n' < /proc/$pid/cmdline | sed 's/^/ARG /'; done",
+                           identity=identity)
+    procs = []
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "PID":
+            procs.append({"pid": value, "cwd": "", "args": []})
+        elif procs and key == "CWD":
+            procs[-1]["cwd"] = value
+        elif procs and key == "ARG":
+            procs[-1]["args"].append(value)
+    if not procs:
+        print("No running coredns process found on %s%s" % (host, (": " + err) if err else ""))
         return None
+    if len(procs) > 1:
+        print("Warning: %d coredns processes on %s, using pid %s" % (len(procs), host, procs[0]["pid"]))
+    proc = procs[0]
+    conf = parse_conf_arg(proc["args"])
+    if not conf:
+        # coredns without -conf reads ./Corefile from its working directory
+        conf = "Corefile"
+    if not conf.startswith("/"):
+        if not proc["cwd"]:
+            print("coredns on %s uses relative config %s, but its working directory is unknown" % (host, conf))
+            return None
+        conf = os.path.join(proc["cwd"], conf)
     return os.path.dirname(conf), os.path.basename(conf)
 
 
@@ -486,63 +523,161 @@ def fetch_remote_corefile(host, dest_dir, tag, identity=None):
         print("Could not determine active CoreFile on %s" % host)
         return False
     remote_dir, corefile_name = found
-    ok = True
-    ok &= scp_from(host, os.path.join(remote_dir, corefile_name),
-                   dest_dir / ("Corefile.%s" % tag), identity=identity)
-    rc, out, err = ssh_run(host, "ls %s/*.json 2>/dev/null | head -1" % remote_dir, identity=identity)
+    print("Active CoreFile on %s: %s/%s" % (host, remote_dir, corefile_name))
+    ok = scp_from(host, os.path.join(remote_dir, corefile_name),
+                  dest_dir / ("Corefile.%s" % tag), identity=identity)
+    rc, out, err = ssh_run(host, "ls %s/*.json 2>/dev/null | head -1" % shlex.quote(remote_dir), identity=identity)
     if rc == 0 and out:
         ok &= scp_from(host, out, dest_dir / ("config.%s.json" % tag), identity=identity)
     return ok
 
 
+def _remote_path(path):
+    """Quote a remote path for the shell while keeping a leading ~ expandable."""
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def _monitor_files(label):
+    return "/tmp/monitor-%s.out" % label, "/tmp/monitor-%s.pid" % label
+
+
+def locate_remote_script(host, script, dirs, identity=None):
+    """Return the first path dirs/script that exists on the host, or None."""
+    for d in dirs:
+        path = "%s/%s" % (d.rstrip("/"), script)
+        rc, out, err = ssh_run(host, "test -f %s && echo ok" % _remote_path(path), identity=identity)
+        if rc == 0 and out == "ok":
+            return path
+    return None
+
+
 def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-process.sh",
-                         fallback_script="monitor-v2.sh",
-                         monitor_dir="~/pqc-coredns/testbed/scripts", identity=None):
-    """Start the monitoring script on a remote host in the background.
-    monitor-process.sh asks for confirmation, so feed it 'y'."""
+                         fallback_script="monitor-v2.sh", monitor_dirs=None,
+                         identity=None, startup_wait=5):
+    """Start the monitoring script on a remote host in the background and
+    verify that it is actually running. Returns the pid, or None when it
+    could not be started (the reason is printed).
+
+    The scripts ask for confirmation, so 'y' is fed on stdin. They are run
+    with 'bash <script>', so they do not need to be executable."""
+    monitor_dirs = monitor_dirs or list(DEFAULT_MONITOR_DIRS)
     found = find_remote_coredns_dir(host, identity=identity)
-    conf_dir = found[0] if found else "/opt/coredns"
-    pcap_flag = "-p" if pcap else ""
-    cmd = ("nohup bash %s/%s coredns -r -i %d -c %s %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
-           % (monitor_dir, script, interval, conf_dir, pcap_flag, label, label))
-    rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd, identity=identity)
-    if rc != 0 or not out:
-        print("monitor-process.sh failed on %s (%s), trying fallback %s" % (host, err, fallback_script))
-        cmd = ("nohup bash %s/%s -c %s -i %d %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
-               % (monitor_dir, fallback_script, conf_dir, interval, pcap_flag, label, label))
-        rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd, identity=identity)
-    if rc != 0 or not out:
-        print("Could not start monitoring on %s: %s" % (host, err))
+    if found is None:
+        print("Monitoring on %s: cannot determine the coredns config directory" % host)
         return None
-    pid = out.splitlines()[-1].strip()
-    ssh_run(host, "echo %s > /tmp/monitor-%s.pid" % (pid, label), identity=identity)
-    print("Monitoring started on %s (pid %s)" % (host, pid))
-    return pid
+    conf_dir = found[0]
+    out_file, pid_file = _monitor_files(label)
+
+    if pcap:
+        rc, _, _ = ssh_run(host, "[ \"$(id -u)\" -eq 0 ] || sudo -n true", identity=identity)
+        if rc != 0:
+            print("Warning: passwordless sudo is not available on %s; the pcap capture will fail" % host)
+
+    attempts = []
+    path = locate_remote_script(host, script, monitor_dirs, identity=identity)
+    if path:
+        attempts.append((path, "coredns -r -i %d -c %s %s -l %s" % (
+            interval, shlex.quote(conf_dir), "-p" if pcap else "", shlex.quote(label))))
+    else:
+        print("Monitoring on %s: %s not found in %s" % (host, script, ", ".join(monitor_dirs)))
+    fallback = locate_remote_script(host, fallback_script, monitor_dirs, identity=identity)
+    if fallback:
+        attempts.append((fallback, "-c %s -i %d %s -l %s" % (
+            shlex.quote(conf_dir), interval, "-p" if pcap else "", shlex.quote(label))))
+    elif fallback_script:
+        print("Monitoring on %s: %s not found in %s" % (host, fallback_script, ", ".join(monitor_dirs)))
+
+    for path, script_args in attempts:
+        cmd = ("printf 'y\\n' | nohup bash %s %s > %s 2>&1 & echo $!"
+               % (_remote_path(path), script_args, out_file))
+        rc, out, err = ssh_run(host, cmd, identity=identity)
+        pid = out.splitlines()[-1].strip() if rc == 0 and out else ""
+        if not pid.isdigit():
+            print("Monitoring on %s: could not launch %s: %s" % (host, path, err or out))
+            continue
+        # the launch itself always "succeeds"; give the script time to run
+        # its checks and verify that it is still alive and created its folder
+        time.sleep(startup_wait)
+        rc, status, _ = ssh_run(host, "kill -0 %s 2>/dev/null && echo alive || echo dead; "
+                                      "ls -dt %s/experiment_%s_* 2>/dev/null | head -1"
+                                % (pid, shlex.quote(conf_dir), shlex.quote(label)), identity=identity)
+        lines = status.splitlines()
+        alive = bool(lines) and lines[0] == "alive"
+        exp_dir = lines[1] if len(lines) > 1 else ""
+        _, log, _ = ssh_run(host, "tail -n 20 %s 2>/dev/null" % out_file, identity=identity)
+        if not alive:
+            print("Monitoring on %s: %s exited right after starting. Output:\n  %s" % (
+                host, path, "\n  ".join(log.splitlines()) or "(no output)"))
+            continue
+        if not exp_dir:
+            print("Warning: %s runs on %s (pid %s) but no experiment folder was created yet" % (path, host, pid))
+        ssh_run(host, "echo %s > %s" % (pid, pid_file), identity=identity)
+        print("Monitoring started on %s with %s (pid %s, folder %s)" % (host, path, pid, exp_dir or "?"))
+        if pcap:
+            _, tcpdump_log, _ = ssh_run(host, "cat %s/tcpdump.log 2>/dev/null" % shlex.quote(exp_dir),
+                                        identity=identity) if exp_dir else (0, "", "")
+            if "listening on" not in tcpdump_log:
+                print("Warning: tcpdump on %s does not seem to capture: %s" % (
+                    host, tcpdump_log.strip() or "no tcpdump.log yet"))
+        return pid
+    print("Could not start monitoring on %s" % host)
+    return None
 
 
-def stop_remote_monitor(host, label, identity=None):
-    rc, out, err = ssh_run(host, "pid=$(cat /tmp/monitor-%s.pid 2>/dev/null); "
-                                 "[ -n \"$pid\" ] && kill -INT $pid; pkill -INT -f 'monitor-.*\\.sh.*%s' 2>/dev/null; true" % (label, label),
-                           identity=identity)
-    print("Monitoring stopped on %s" % host)
+def stop_remote_monitor(host, label, identity=None, timeout=15):
+    """Stop the monitor script and wait until it finished its cleanup (so the
+    pcap is complete before downloading).
+
+    SIGTERM, not SIGINT: background jobs of a non-interactive shell ignore
+    SIGINT, and the script cannot trap a signal that was ignored at start."""
+    out_file, pid_file = _monitor_files(label)
+    rc, pid, _ = ssh_run(host, "cat %s 2>/dev/null" % pid_file, identity=identity)
+    pid = pid.strip()
+    if not pid.isdigit():
+        print("Monitoring on %s: no pid file %s, was it started?" % (host, pid_file))
+        return False
+    ssh_run(host, "kill -TERM %s 2>/dev/null" % pid, identity=identity)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rc, out, _ = ssh_run(host, "kill -0 %s 2>/dev/null && echo alive || echo dead" % pid, identity=identity)
+        if out == "dead":
+            ssh_run(host, "rm -f %s" % pid_file, identity=identity)
+            print("Monitoring stopped on %s" % host)
+            return True
+        time.sleep(1)
+    print("Monitoring on %s did not stop within %ds, killing it" % (host, timeout))
+    ssh_run(host, "pkill -KILL -P %s 2>/dev/null; kill -KILL %s 2>/dev/null; rm -f %s"
+            % (pid, pid, pid_file), identity=identity)
+    return False
 
 
 def download_remote_monitor_data(host, label, dest_dir, tag, identity=None):
     """Download the newest experiment_* folder created by the monitor script."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    out_file, _ = _monitor_files(label)
+    scp_from(host, out_file, dest_dir / ("monitor.out.%s" % tag), identity=identity)
     found = find_remote_coredns_dir(host, identity=identity)
-    conf_dir = found[0] if found else "/opt/coredns"
-    rc, out, err = ssh_run(host, "ls -dt %s/experiment_%s_* 2>/dev/null | head -1" % (conf_dir, label), identity=identity)
+    if found is None:
+        print("Cannot download monitor data from %s: config directory unknown" % host)
+        return False
+    conf_dir = found[0]
+    rc, out, err = ssh_run(host, "ls -dt %s/experiment_%s_* 2>/dev/null | head -1"
+                           % (shlex.quote(conf_dir), shlex.quote(label)), identity=identity)
     if rc != 0 or not out:
-        print("No monitor output found on %s for label %s" % (host, label))
+        print("No monitor output found on %s for label %s in %s" % (host, label, conf_dir))
         return False
     remote_dir = out
-    rc, listing, err = ssh_run(host, "ls %s" % remote_dir, identity=identity)
+    rc, listing, err = ssh_run(host, "ls %s" % shlex.quote(remote_dir), identity=identity)
     ok = True
-    for f in listing.splitlines():
-        if f.strip():
-            ok &= scp_from(host, os.path.join(remote_dir, f.strip()), dest_dir / ("%s.%s" % (f.strip(), tag)), identity=identity)
+    files = [f.strip() for f in listing.splitlines() if f.strip()]
+    for f in files:
+        ok &= scp_from(host, os.path.join(remote_dir, f), dest_dir / ("%s.%s" % (f, tag)), identity=identity)
+    print("Downloaded %d monitor file(s) from %s:%s" % (len(files), host, remote_dir))
     return ok
 
 
@@ -626,6 +761,7 @@ def parse_args():
     parser.add_argument("--nameserver-ssh", default="", help="SSH host of our nameserver, e.g. hydra-dns.au (optional)")
     parser.add_argument("--no-monitor", action="store_true", help="Do not start/stop remote monitoring")
     parser.add_argument("--monitor-script", default="monitor-process.sh", help="Monitoring script on the remote host")
+    parser.add_argument("--monitor-dir", default="", help="Directory of the monitor scripts on the remote hosts (default: search %s)" % ", ".join(DEFAULT_MONITOR_DIRS).replace("%", "%%"))
     parser.add_argument("--monitor-fallback", default="monitor-v2.sh", help="Fallback monitoring script (system-wide)")
     parser.add_argument("--monitor-interval", type=int, default=1, help="Monitoring sample interval in seconds (default: 1)")
     parser.add_argument("--no-pcap", action="store_true", help="Do not capture a pcap while monitoring")
@@ -743,15 +879,27 @@ def main():
     print(description)
 
     # start monitoring
+    # (abort before any Atlas measurement is created when it cannot start,
+    # an experiment without the server-side data is of little use)
     if not args.no_monitor:
-        if args.resolver_ssh:
-            start_remote_monitor(args.resolver_ssh, args.label, interval=args.monitor_interval,
-                                 pcap=not args.no_pcap, script=args.monitor_script,
-                                 fallback_script=args.monitor_fallback, identity=resolver_identity)
-        if args.nameserver_ssh:
-            start_remote_monitor(args.nameserver_ssh, args.label, interval=args.monitor_interval,
-                                 pcap=not args.no_pcap, script=args.monitor_script,
-                                 fallback_script=args.monitor_fallback, identity=nameserver_identity)
+        monitor_dirs = [args.monitor_dir] if args.monitor_dir else None
+        started = []
+        failed = []
+        for host, identity in [(args.resolver_ssh, resolver_identity),
+                               (args.nameserver_ssh, nameserver_identity)]:
+            if not host:
+                continue
+            pid = start_remote_monitor(host, args.label, interval=args.monitor_interval,
+                                       pcap=not args.no_pcap, script=args.monitor_script,
+                                       fallback_script=args.monitor_fallback,
+                                       monitor_dirs=monitor_dirs, identity=identity)
+            (started if pid else failed).append((host, identity))
+        if failed:
+            for host, identity in started:
+                stop_remote_monitor(host, args.label, identity=identity)
+            print("Aborting: monitoring could not be started on %s (use --no-monitor to run without it)"
+                  % ", ".join(h for h, _ in failed))
+            sys.exit(1)
 
     # run all combinations sequentially
     active_ids = set()
