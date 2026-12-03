@@ -394,17 +394,20 @@ def run_combination(algorithm, location, args, sources, out_dir, timestamp, acti
 # SSH helpers (resolver / nameserver)
 # ---------------------------------------------------------------------------
 
-def _ssh_options():
-    """Common ssh options; includes the identity file when --ssh-identity is set."""
+def _ssh_options(identity=None):
+    """Common ssh options; includes the identity file when one is set
+    (per-host identity via --resolver-ssh-identity/--nameserver-ssh-identity,
+    falling back to --ssh-identity)."""
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-    if SSH_IDENTITY:
-        options += ["-i", SSH_IDENTITY]
+    key = identity or SSH_IDENTITY
+    if key:
+        options += ["-i", key]
     return options
 
 
-def check_ssh_connection(host):
+def check_ssh_connection(host, identity=None):
     """Fail fast with a clear message when no ssh connection can be established."""
-    cmd = ["ssh"] + _ssh_options() + [host, "true"]
+    cmd = ["ssh"] + _ssh_options(identity) + [host, "true"]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print("Error: could not establish an ssh connection to %s: %s" % (host, result.stderr.strip()))
@@ -412,15 +415,15 @@ def check_ssh_connection(host):
     return True
 
 
-def ssh_run(host, command, input_text=None):
+def ssh_run(host, command, input_text=None, identity=None):
     """Run a command on a remote host via ssh, return (returncode, stdout, stderr)."""
-    cmd = ["ssh"] + _ssh_options() + [host, command]
+    cmd = ["ssh"] + _ssh_options(identity) + [host, command]
     result = subprocess.run(cmd, capture_output=True, text=True, input=input_text)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
-def scp_from(host, remote_path, local_path):
-    cmd = ["scp"] + _ssh_options() + ["%s:%s" % (host, remote_path), str(local_path)]
+def scp_from(host, remote_path, local_path, identity=None):
+    cmd = ["scp"] + _ssh_options(identity) + ["%s:%s" % (host, remote_path), str(local_path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print("scp failed for %s:%s: %s" % (host, remote_path, result.stderr.strip()))
@@ -428,16 +431,16 @@ def scp_from(host, remote_path, local_path):
     return True
 
 
-def find_remote_coredns_dir(host):
+def find_remote_coredns_dir(host, identity=None):
     """Find the directory of the active CoreFile on a remote host using
     ps -ef (fallback: service coredns status)."""
-    rc, out, err = ssh_run(host, r"ps -ef | grep '[c]oredns' | grep -o '\-conf [^ ]*' | head -1")
+    rc, out, err = ssh_run(host, r"ps -ef | grep '[c]oredns' | grep -o '\-conf [^ ]*' | head -1", identity=identity)
     conf = ""
     if rc == 0 and out:
         conf = out.split()[-1] if out.split() else ""
     if not conf:
         rc, out, err = ssh_run(host, "pid=$(pidof coredns | awk '{print $1}'); "
-                                     "[ -n \"$pid\" ] && tr '\\0' ' ' < /proc/$pid/cmdline")
+                                     "[ -n \"$pid\" ] && tr '\\0' ' ' < /proc/$pid/cmdline", identity=identity)
         if rc == 0 and "-conf" in out:
             conf = out.split("-conf")[1].split()[0]
     if not conf:
@@ -445,72 +448,73 @@ def find_remote_coredns_dir(host):
     return os.path.dirname(conf), os.path.basename(conf)
 
 
-def fetch_remote_corefile(host, dest_dir, tag):
+def fetch_remote_corefile(host, dest_dir, tag, identity=None):
     """Download the active CoreFile and the settings json (config.json) of a
     remote coredns into dest_dir, renamed to indicate the origin."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    found = find_remote_coredns_dir(host)
+    found = find_remote_coredns_dir(host, identity=identity)
     if found is None:
         print("Could not determine active CoreFile on %s" % host)
         return False
     remote_dir, corefile_name = found
     ok = True
     ok &= scp_from(host, os.path.join(remote_dir, corefile_name),
-                   dest_dir / ("Corefile.%s" % tag))
-    rc, out, err = ssh_run(host, "ls %s/*.json 2>/dev/null | head -1" % remote_dir)
+                   dest_dir / ("Corefile.%s" % tag), identity=identity)
+    rc, out, err = ssh_run(host, "ls %s/*.json 2>/dev/null | head -1" % remote_dir, identity=identity)
     if rc == 0 and out:
-        ok &= scp_from(host, out, dest_dir / ("config.%s.json" % tag))
+        ok &= scp_from(host, out, dest_dir / ("config.%s.json" % tag), identity=identity)
     return ok
 
 
 def start_remote_monitor(host, label, interval=1, pcap=True, script="monitor-process.sh",
                          fallback_script="monitor-v2.sh",
-                         monitor_dir="~/pqc-coredns/testbed/scripts"):
+                         monitor_dir="~/pqc-coredns/testbed/scripts", identity=None):
     """Start the monitoring script on a remote host in the background.
     monitor-process.sh asks for confirmation, so feed it 'y'."""
-    found = find_remote_coredns_dir(host)
+    found = find_remote_coredns_dir(host, identity=identity)
     conf_dir = found[0] if found else "/opt/coredns"
     pcap_flag = "-p" if pcap else ""
     cmd = ("nohup bash %s/%s coredns -r -i %d -c %s %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
            % (monitor_dir, script, interval, conf_dir, pcap_flag, label, label))
-    rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd)
+    rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd, identity=identity)
     if rc != 0 or not out:
         print("monitor-process.sh failed on %s (%s), trying fallback %s" % (host, err, fallback_script))
         cmd = ("nohup bash %s/%s -c %s -i %d %s -l %s > /tmp/monitor-%s.out 2>&1 & echo $!"
                % (monitor_dir, fallback_script, conf_dir, interval, pcap_flag, label, label))
-        rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd)
+        rc, out, err = ssh_run(host, "printf 'y\\n' | " + cmd, identity=identity)
     if rc != 0 or not out:
         print("Could not start monitoring on %s: %s" % (host, err))
         return None
     pid = out.splitlines()[-1].strip()
-    ssh_run(host, "echo %s > /tmp/monitor-%s.pid" % (pid, label))
+    ssh_run(host, "echo %s > /tmp/monitor-%s.pid" % (pid, label), identity=identity)
     print("Monitoring started on %s (pid %s)" % (host, pid))
     return pid
 
 
-def stop_remote_monitor(host, label):
+def stop_remote_monitor(host, label, identity=None):
     rc, out, err = ssh_run(host, "pid=$(cat /tmp/monitor-%s.pid 2>/dev/null); "
-                                 "[ -n \"$pid\" ] && kill -INT $pid; pkill -INT -f 'monitor-.*\\.sh.*%s' 2>/dev/null; true" % (label, label))
+                                 "[ -n \"$pid\" ] && kill -INT $pid; pkill -INT -f 'monitor-.*\\.sh.*%s' 2>/dev/null; true" % (label, label),
+                           identity=identity)
     print("Monitoring stopped on %s" % host)
 
 
-def download_remote_monitor_data(host, label, dest_dir, tag):
+def download_remote_monitor_data(host, label, dest_dir, tag, identity=None):
     """Download the newest experiment_* folder created by the monitor script."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    found = find_remote_coredns_dir(host)
+    found = find_remote_coredns_dir(host, identity=identity)
     conf_dir = found[0] if found else "/opt/coredns"
-    rc, out, err = ssh_run(host, "ls -dt %s/experiment_%s_* 2>/dev/null | head -1" % (conf_dir, label))
+    rc, out, err = ssh_run(host, "ls -dt %s/experiment_%s_* 2>/dev/null | head -1" % (conf_dir, label), identity=identity)
     if rc != 0 or not out:
         print("No monitor output found on %s for label %s" % (host, label))
         return False
     remote_dir = out
-    rc, listing, err = ssh_run(host, "ls %s" % remote_dir)
+    rc, listing, err = ssh_run(host, "ls %s" % remote_dir, identity=identity)
     ok = True
     for f in listing.splitlines():
         if f.strip():
-            ok &= scp_from(host, os.path.join(remote_dir, f.strip()), dest_dir / ("%s.%s" % (f.strip(), tag)))
+            ok &= scp_from(host, os.path.join(remote_dir, f.strip()), dest_dir / ("%s.%s" % (f.strip(), tag)), identity=identity)
     return ok
 
 
@@ -604,6 +608,8 @@ def parse_args():
     parser.add_argument("--analyze-script", default="analyze.py", help="Path to analyze.py")
     parser.add_argument("--plot-script", default="plot.py", help="Path to plot.py")
     parser.add_argument("--ssh-identity", default="", help="Private key file used for ssh/scp (default: ssh agent/config)")
+    parser.add_argument("--resolver-ssh-identity", default="", help="Private key for --resolver-ssh (default: --ssh-identity)")
+    parser.add_argument("--nameserver-ssh-identity", default="", help="Private key for --nameserver-ssh (default: --ssh-identity)")
     parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     args = parser.parse_args()
     args.algorithms = [a.strip() for a in args.algorithms.split(",") if a.strip()]
@@ -673,10 +679,13 @@ def main():
     out_dir = Path(args.output_dir) / ("%s-%s" % (args.label, timestamp))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # fail fast if an ssh host cannot be reached
-    for host in [h for h in [args.resolver_ssh, args.nameserver_ssh] if h]:
-        if not check_ssh_connection(host):
-            return
+    # fail fast if an ssh host cannot be reached (per-host identity keys)
+    resolver_identity = args.resolver_ssh_identity or args.ssh_identity or None
+    nameserver_identity = args.nameserver_ssh_identity or args.ssh_identity or None
+    if args.resolver_ssh and not check_ssh_connection(args.resolver_ssh, identity=resolver_identity):
+        return
+    if args.nameserver_ssh and not check_ssh_connection(args.nameserver_ssh, identity=nameserver_identity):
+        return
 
     # build the probe sources once; the Atlas backend applies the
     # location/tag filters, so no client-side probe selection is needed
@@ -699,10 +708,10 @@ def main():
     resolver_corefile = None
     ns_corefile = None
     if args.resolver_ssh:
-        if fetch_remote_corefile(args.resolver_ssh, out_dir, "resolver"):
+        if fetch_remote_corefile(args.resolver_ssh, out_dir, "resolver", identity=resolver_identity):
             resolver_corefile = str(out_dir / "Corefile.resolver")
     if args.nameserver_ssh:
-        if fetch_remote_corefile(args.nameserver_ssh, out_dir, "nameserver"):
+        if fetch_remote_corefile(args.nameserver_ssh, out_dir, "nameserver", identity=nameserver_identity):
             ns_corefile = str(out_dir / "Corefile.nameserver")
 
     description, metadata = build_description(args, resolver_corefile, ns_corefile)
@@ -715,11 +724,11 @@ def main():
         if args.resolver_ssh:
             start_remote_monitor(args.resolver_ssh, args.label, interval=args.monitor_interval,
                                  pcap=not args.no_pcap, script=args.monitor_script,
-                                 fallback_script=args.monitor_fallback)
+                                 fallback_script=args.monitor_fallback, identity=resolver_identity)
         if args.nameserver_ssh:
             start_remote_monitor(args.nameserver_ssh, args.label, interval=args.monitor_interval,
                                  pcap=not args.no_pcap, script=args.monitor_script,
-                                 fallback_script=args.monitor_fallback)
+                                 fallback_script=args.monitor_fallback, identity=nameserver_identity)
 
     # run all combinations sequentially
     active_ids = set()
@@ -762,19 +771,21 @@ def main():
         print("Aborting experiment: %s" % (e,))
         if not args.no_monitor:
             if args.resolver_ssh:
-                stop_remote_monitor(args.resolver_ssh, args.label)
+                stop_remote_monitor(args.resolver_ssh, args.label, identity=resolver_identity)
             if args.nameserver_ssh:
-                stop_remote_monitor(args.nameserver_ssh, args.label)
+                stop_remote_monitor(args.nameserver_ssh, args.label, identity=nameserver_identity)
         sys.exit(1)
 
     # stop monitoring and download the data
     if not args.no_monitor:
         if args.resolver_ssh:
-            stop_remote_monitor(args.resolver_ssh, args.label)
-            download_remote_monitor_data(args.resolver_ssh, args.label, out_dir / "Resolver", "resolver")
+            stop_remote_monitor(args.resolver_ssh, args.label, identity=resolver_identity)
+            download_remote_monitor_data(args.resolver_ssh, args.label, out_dir / "Resolver", "resolver",
+                                         identity=resolver_identity)
         if args.nameserver_ssh:
-            stop_remote_monitor(args.nameserver_ssh, args.label)
-            download_remote_monitor_data(args.nameserver_ssh, args.label, out_dir / "NS", "nameserver")
+            stop_remote_monitor(args.nameserver_ssh, args.label, identity=nameserver_identity)
+            download_remote_monitor_data(args.nameserver_ssh, args.label, out_dir / "NS", "nameserver",
+                                         identity=nameserver_identity)
 
     print("Experiment finished. Results in %s (measurement ids: %s)" % (out_dir, all_ids))
 
