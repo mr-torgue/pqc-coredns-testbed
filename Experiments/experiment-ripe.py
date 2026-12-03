@@ -138,21 +138,25 @@ def get_assigned_probes(msm_id):
     return [p if isinstance(p, int) else p.get("id") for p in probes]
 
 
-def print_assigned_probes(msm_id, requested=None, timeout=120, poll_interval=5):
-    """Poll until Atlas has assigned probes to the measurement (assignment is
-    asynchronous), print the selected probe ids and verify that the expected
-    amount of probes was selected."""
+def print_assigned_probes(msm_id, requested=None, timeout=30, poll_interval=5):
+    """Print the probes Atlas assigned to a measurement and verify the count.
+
+    probes_count is set as soon as the measurement is created; the concrete
+    probe id list is populated asynchronously, so only wait briefly for it."""
     deadline = time.time() + timeout
-    ids = []
+    ids, count = [], 0
     while time.time() < deadline:
-        ids = get_assigned_probes(msm_id)
-        if ids:
+        measurement = get_measurement(msm_id) or {}
+        ids = [p if isinstance(p, int) else p.get("id") for p in measurement.get("probes", [])]
+        count = int(measurement.get("probes_count") or 0) or len(ids)
+        if ids and (requested is None or count >= requested):
             break
         time.sleep(poll_interval)
-    print("Measurement %s selected probes (%d): %s" % (msm_id, len(ids), ids))
-    if requested is not None and len(ids) < requested:
+    print("Measurement %s selected %d probes (requested %s): %s" % (
+        msm_id, count, requested, ids if ids else "id list still pending"))
+    if requested is not None and count < requested:
         raise RuntimeError("Measurement %s selected only %d probes, but %d were requested"
-                           % (msm_id, len(ids), requested))
+                           % (msm_id, count, requested))
     return ids
 
 
@@ -169,7 +173,7 @@ def build_sources(nr_probes, probe_location="WW", reuse_id=0, probes=None, tags=
         return [AtlasSource(type="msm", value=reuse_id, requested=nr_probes)]
     if probe_location == "WW":
         print("Using %d random probes world-wide" % nr_probes)
-        return [AtlasSource(type="area", value="WW", requested=nr_probes, tags=tags)]
+        return [AtlasSource(type="region", value="world", requested=nr_probes, tags=tags)]
     if probe_location in KNOWN_AREAS:
         print("Using %d random probes from area %s" % (nr_probes, probe_location))
         return [AtlasSource(type="area", value=probe_location, requested=nr_probes, tags=tags)]
