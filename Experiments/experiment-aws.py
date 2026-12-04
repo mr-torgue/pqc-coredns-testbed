@@ -50,7 +50,6 @@ from remote import (
     ServerMonitoring,
     add_server_args,
     apply_server_args,
-    check_ssh_connection,
     ssh_run,
 )
 
@@ -227,6 +226,137 @@ def parse_runner_output(raw):
 
 
 # ---------------------------------------------------------------------------
+# client checks
+# ---------------------------------------------------------------------------
+
+CHECK_SCRIPT = r'''echo "@@HOST $(hostname)"
+echo "@@BASH ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"
+for t in kdig awk mktemp; do
+    if command -v "$t" >/dev/null 2>&1; then echo "@@TOOL $t ok"; else echo "@@TOOL $t missing"; fi
+done
+if date +%%N | grep -q '^[0-9]\{9\}$'; then echo "@@TOOL date-ns ok"; else echo "@@TOOL date-ns missing"; fi
+command -v kdig >/dev/null 2>&1 || exit 0
+echo "@@KDIG $(kdig --version 2>&1 | head -n 1)"
+for f in quic tls; do
+    if kdig -h 2>&1 | grep -q -- "+\[no\]$f"; then echo "@@FEATURE $f yes"; else echo "@@FEATURE $f no"; fi
+done
+echo "@@NTP $(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+echo "@@OFFSET $(chronyc tracking 2>/dev/null | awk -F': *' '/^System time/ {print $2}')"
+%(queries)s
+'''
+
+CHECK_QUERY = r'''echo "@@PROTO %(protocol)s"
+kdig %(kdig)s 2>&1
+echo "@@PROTOEND %(protocol)s $?"
+'''
+
+
+def check_client(args, client):
+    """Run the readiness checks on one client; returns a result dict with
+    'errors' and 'warnings' lists."""
+    check_args = argparse.Namespace(**vars(args))
+    check_args.qtype = "SOA"
+    check_args.timeout = min(args.timeout, 5)
+    check_args.retry = 1
+    queries = "".join(CHECK_QUERY % {
+        "protocol": p,
+        "kdig": " ".join(shlex.quote(o) for o in kdig_options(check_args, p) + [args.domain])}
+        for p in args.protocols)
+    result = {"client": client, "errors": [], "warnings": [], "protocols": {},
+              "tools": {}, "features": {}}
+    rc, out, err = ssh_run(client["host"], "bash -s", input_text=CHECK_SCRIPT % {"queries": queries},
+                           identity=client["identity"])
+    if rc != 0 and "@@HOST" not in out:
+        result["errors"].append("ssh failed: %s" % (err or out or "rc %d" % rc))
+        return result
+
+    block, proto = [], None
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "@@HOST":
+            result["host"] = value
+        elif key == "@@BASH":
+            result["bash"] = value
+        elif key == "@@TOOL":
+            name, state = value.split()
+            result["tools"][name] = state == "ok"
+        elif key == "@@KDIG":
+            result["kdig"] = value
+        elif key == "@@FEATURE":
+            name, state = value.split()
+            result["features"][name] = state == "yes"
+        elif key == "@@NTP":
+            result["ntp"] = value.strip()
+        elif key == "@@OFFSET":
+            result["offset"] = value.strip()
+        elif key == "@@PROTO":
+            proto, block = value, []
+        elif key == "@@PROTOEND" and proto:
+            result["protocols"][proto] = parse_kdig("\n".join(block))
+            proto = None
+        elif proto:
+            block.append(line)
+
+    for tool, ok in result["tools"].items():
+        if not ok:
+            result["errors"].append("%s is missing%s" % (
+                tool, " (apt install knot-dnsutils)" if tool == "kdig" else ""))
+    try:
+        major, minor = (int(x) for x in result.get("bash", "0.0").split("."))
+        if (major, minor) < (4, 3):
+            result["errors"].append("bash %s is too old (4.3+ needed for mapfile/wait -n)" % result["bash"])
+    except ValueError:
+        result["errors"].append("cannot determine the bash version")
+    for protocol, feature in (("DoQ", "quic"), ("DoT", "tls")):
+        if protocol in args.protocols and result["features"].get(feature) is False:
+            result["errors"].append("kdig has no %s support (+%s), needed for %s; install a kdig "
+                                    "built with it (e.g. Knot DNS from the CZ.NIC repository)"
+                                    % (feature.upper(), feature, protocol))
+    for protocol in args.protocols:
+        r = result["protocols"].get(protocol)
+        if r is None:
+            if result["tools"].get("kdig"):
+                result["errors"].append("%s test query did not run" % protocol)
+        elif r["rtt_ms"] is None:
+            result["errors"].append("%s query to %s:%s failed: %s" % (
+                protocol, args.resolver, args.port or DEFAULT_PORTS[protocol], r["error"]))
+    if not args.sequential and len(args.clients_list) > 1:
+        if result.get("ntp") not in ("yes",):
+            result["warnings"].append("clock not reported as NTP-synchronized (timedatectl: %s); "
+                                      "the common start time may be off" % result.get("ntp", "unknown"))
+        m = re.match(r"([\d.]+) seconds", result.get("offset") or "")
+        if m and float(m.group(1)) > 0.01:
+            result["warnings"].append("clock offset %s (chrony)" % result["offset"])
+    return result
+
+
+def check_clients(args, clients):
+    """Check all clients in parallel and print a table; returns True when
+    every client is ready for every requested protocol."""
+    print("Checking %d client(s): tools, kdig features, clock, a %s test query per protocol..."
+          % (len(clients), "SOA %s" % args.domain))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(clients)) as pool:
+        results = list(pool.map(lambda c: check_client(args, c), clients))
+    ok = True
+    for r in results:
+        c = r["client"]
+        c["kdig"] = r.get("kdig", "")
+        protos = ", ".join(
+            "%s %s" % (p, ("%.1f ms" % v["rtt_ms"]) if v["rtt_ms"] is not None else "FAILED")
+            for p, v in r["protocols"].items())
+        print("  %s (%s, %s): %s | bash %s | quic %s, tls %s | ntp %s%s | %s" % (
+            c["name"], c["host"], r.get("host", "?"), r.get("kdig", "no kdig"), r.get("bash", "?"),
+            "yes" if r["features"].get("quic") else "no", "yes" if r["features"].get("tls") else "no",
+            r.get("ntp", "?"), (" (%s)" % r["offset"]) if r.get("offset") else "", protos or "-"))
+        for e in r["errors"]:
+            print("    ERROR: %s" % e)
+        for w in r["warnings"]:
+            print("    WARNING: %s" % w)
+        ok &= not r["errors"]
+    return ok, results
+
+
+# ---------------------------------------------------------------------------
 # experiment
 # ---------------------------------------------------------------------------
 
@@ -394,6 +524,7 @@ def parse_args():
     parser.add_argument("-d", "--description", default="", help="Free text stored in the json")
     parser.add_argument("--output-dir", default=".", help="Directory for results and downloaded data (default: cwd)")
     parser.add_argument("--analyze", action="store_true", help="Summarise and plot the results (analyze_ripe.py) afterwards")
+    parser.add_argument("--check-only", action="store_true", help="Only check the clients (tools, kdig QUIC/TLS support, clock, a test query per protocol) and exit")
     parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
     add_server_args(parser)
     args = parser.parse_args()
@@ -429,6 +560,10 @@ def main():
     a, l, p = combinations[0]
     print("  Example name: %s" % query_names(args, clients[0]["index"], a, l, p, 0)[0])
     print("  Total:        %d queries" % (len(combinations) * len(clients) * args.count * args.repeat))
+    if args.check_only:
+        ready, _ = check_clients(args, clients)
+        print("All clients are ready" if ready else "Not all clients are ready")
+        sys.exit(0 if ready else 1)
     if not args.yes and input("Press Y/y to confirm and run the experiment: ").lower() != "y":
         print("Experiment cancelled by user")
         return
@@ -437,24 +572,11 @@ def main():
     out_dir = Path(args.output_dir) / ("%s-%s" % (args.label, timestamp))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # fail fast: clients and servers reachable, kdig installed on the clients
-    for c in clients:
-        if not check_ssh_connection(c["host"], identity=c["identity"]):
-            sys.exit(1)
-        rc, out, _ = ssh_run(c["host"], "kdig --version 2>&1 | head -n 1", identity=c["identity"])
-        if rc != 0 or "kdig" not in out.lower():
-            sys.exit("Error: kdig is not available on %s (apt install knot-dnsutils)" % c["host"])
-        c["kdig"] = out.strip()
-        print("  %s: %s" % (c["name"], c["kdig"]))
-        # a kdig without QUIC/TLS support would silently not use it
-        for protocol, option in (("DoQ", "quic"), ("DoT", "tls")):
-            if protocol in args.protocols:
-                rc, out, _ = ssh_run(c["host"], "kdig -h 2>&1 | grep -c -- '+\\[no\\]%s'" % option,
-                                     identity=c["identity"])
-                if not out.strip().isdigit() or int(out.strip()) == 0:
-                    sys.exit("Error: kdig on %s has no %s support (+%s), needed for %s; install a "
-                             "kdig built with it (e.g. Knot DNS from the CZ.NIC repository)"
-                             % (c["host"], option.upper(), option, protocol))
+    # fail fast: every client reachable and ready (tools, kdig QUIC/TLS
+    # support, a working test query per protocol), servers reachable
+    ready, checks = check_clients(args, clients)
+    if not ready:
+        sys.exit("Aborting: not all clients are ready (see the errors above)")
     servers = ServerMonitoring(args)
     if not servers.check_connections():
         sys.exit(1)
@@ -462,6 +584,7 @@ def main():
     corefiles = servers.fetch_corefiles(out_dir)
     metadata = {k: v for k, v in vars(args).items() if k not in ("clients_list",)}
     metadata.update({"timestamp": timestamp, "clients": clients, "corefiles": corefiles,
+                     "client_checks": [{k: v for k, v in r.items() if k != "client"} for r in checks],
                      "combinations": ["-".join(x for x in c if x) for c in combinations]})
     meta_path = out_dir / ("%s-%s.json" % (args.label, timestamp))
     meta_path.write_text(json.dumps(metadata, indent=2, default=str))
