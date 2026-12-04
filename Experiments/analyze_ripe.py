@@ -1,6 +1,6 @@
 """
-Analyse and plot the RIPE Atlas DNS results written by experiment-ripe.py
-(or get_ripe_results.py).
+Analyse and plot the DNS results written by experiment-ripe.py (or
+get_ripe_results.py) and experiment-aws.py.
 
 Input: a results CSV with one row per Atlas DNS result (json_normalize'd),
 i.e. columns such as prb_id, result.rt, result.size, error.timeout, rcode, tc,
@@ -32,8 +32,8 @@ OUTCOME_COLORS = {
 }
 
 
-def _combination(row_alg, row_loc):
-    parts = [str(p) for p in (row_alg, row_loc) if isinstance(p, str) and p]
+def _combination(*values):
+    parts = [str(p) for p in values if isinstance(p, str) and p]
     return "-".join(parts) or "default"
 
 
@@ -44,7 +44,9 @@ def prepare(df):
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("").astype(str)
-    df["combination"] = [_combination(a, l) for a, l in zip(df["algorithm"], df["strategy"])]
+    # experiment-aws.py results also have a protocol (UDP/TCP/DoT/DoQ)
+    protocol = df["protocol"].fillna("").astype(str) if "protocol" in df.columns else pd.Series("", index=df.index)
+    df["combination"] = [_combination(a, l, p) for a, l, p in zip(df["algorithm"], df["strategy"], protocol)]
 
     rt = pd.to_numeric(df.get("result.rt"), errors="coerce") if "result.rt" in df else pd.Series(np.nan, index=df.index)
     df["rt"] = rt
