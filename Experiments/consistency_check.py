@@ -399,6 +399,78 @@ def local_ips(pcap, given):
     return {ip for ip, n in pcap["ips"].items() if n >= 0.8 * top}
 
 
+QTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 28: "AAAA", 43: "DS", 48: "DNSKEY"}
+
+
+def check_upstream_servers(rep, out_q, out_r, n_client):
+    """Per upstream server and per repeated question: answers, timeouts,
+    truncation and latency, matched by (server, port, id, name, transport)."""
+    responses = defaultdict(list)
+    for r in out_r:
+        responses[(r["src"], r["dport"], r["id"], r["qname"], r["transport"])].append(r)
+    servers = defaultdict(lambda: {"sent": 0, "lost": 0, "tc": 0, "stub": 0, "rtt": []})
+    questions = defaultdict(lambda: defaultdict(lambda: {"sent": 0, "rtt": []}))
+    for q in out_q:
+        cands = [r for r in responses.get((q["dst"], q["sport"], q["id"], q["qname"], q["transport"]), [])
+                 if r["ts"] >= q["ts"]]
+        s = servers[(q["dst"], q["transport"])]
+        s["sent"] += 1
+        per_server = questions[(q["qname"], q["qtype"])][q["dst"]]
+        per_server["sent"] += 1
+        if not cands:
+            s["lost"] += 1
+            continue
+        r = min(cands, key=lambda x: x["ts"])
+        rtt = (r["ts"] - q["ts"]) * 1000
+        s["rtt"].append(rtt)
+        per_server["rtt"].append(rtt)
+        if r["tc"]:
+            s["tc"] += 1
+            if r["ancount"] == 0 and r["size"] < 100:
+                s["stub"] += 1  # header + question only: typical RRL "slip"
+
+    rep.info("upstream servers (sent / unanswered / truncated / median RTT):")
+    for (ip, transport), s in sorted(servers.items(), key=lambda kv: -kv[1]["sent"])[:15]:
+        med = f"{statistics.median(s['rtt']):.1f} ms" if s["rtt"] else "-"
+        rep.info(f"  {ip:<16} {transport}  {s['sent']:>7} / {s['lost']:>6} / {s['tc']:>6} / {med}")
+    for (ip, transport), s in servers.items():
+        if s["sent"] >= 50 and s["lost"] / s["sent"] > 0.05:
+            rrl = (f"; {s['stub']} of its {s['tc']} truncated answers are empty stubs, the "
+                   f"signature of response rate limiting (RRL)") if s["stub"] > 0.5 * max(1, s["tc"]) else ""
+            rep.issue(f"{ip} ({transport}) left {s['lost']} of {s['sent']} queries "
+                      f"({100 * s['lost'] / s['sent']:.0f}%) unanswered: each costs a full client "
+                      f"timeout{rrl}")
+
+    # the same question asked over and over: the answer is not cached
+    # (DS/DNSKEY/NS/SOA answers have TTLs of hours; 100 repeats in one run is a cache miss)
+    repeated = []
+    for (qname, qtype), by_server in sorted(questions.items(), key=lambda kv: -sum(v["sent"] for v in kv[1].values())):
+        sent = sum(v["sent"] for v in by_server.values())
+        tname = QTYPES.get(qtype, str(qtype))
+        if tname in ("DS", "DNSKEY", "NS", "SOA") and sent >= 100:
+            repeated.append((qname, tname, sent))
+        if sent < max(100, 0.2 * n_client):
+            continue
+        # does server selection take latency into account?
+        meds = {ip: statistics.median(v["rtt"]) for ip, v in by_server.items() if len(v["rtt"]) >= 20}
+        shares = {ip: v["sent"] / sent for ip, v in by_server.items() if ip in meds}
+        if len(meds) >= 3:
+            fast, slow = min(meds, key=meds.get), max(meds, key=meds.get)
+            if meds[slow] > 3 * meds[fast] + 20 and shares[slow] >= 0.7 * shares[fast]:
+                rep.issue(f"{qname or '.'}/{tname}: servers are used about equally although their "
+                          f"RTT ranges from {meds[fast]:.1f} ms ({fast}) to {meds[slow]:.1f} ms "
+                          f"({slow}): server selection ignores latency")
+    if repeated:
+        total = sum(n for _, _, n in repeated)
+        per = f" ({total / n_client:.2f} per client query)" if n_client else ""
+        rep.issue(f"{len(repeated)} DS/DNSKEY/NS/SOA questions were sent upstream {total} times "
+                  f"in total{per}: these answers are not cached")
+        for qname, tname, sent in repeated[:5]:
+            rep.info(f"  {qname or '.'}/{tname}: {sent} times")
+        if len(repeated) > 5:
+            rep.info(f"  ... and {len(repeated) - 5} more")
+
+
 def check(directory, node, given_ips, tolerance, csv_out):
     rep = Report()
     node_dir = find_subdir(directory, RES_DIR_NAMES if node == "resolver" else NS_DIR_NAMES)
@@ -539,6 +611,7 @@ def check(directory, node, given_ips, tolerance, csv_out):
     out_proto = Counter(q["transport"] for q in out_q)
     rep.info(f"DNS queries sent over port 53: {dict(out_proto)}, responses {len(out_r)}, "
              f"truncated responses {sum(1 for r in out_r if r['tc'])}")
+    check_upstream_servers(rep, out_q, out_r, len(queries))
     flows = defaultdict(lambda: {"packets": 0, "bytes": 0, "first": None, "last": None,
                                  "initial": 0, "zero_rtt": 0, "syn": False})
     for p in pcap["enc"]:
