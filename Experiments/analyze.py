@@ -1,540 +1,1107 @@
-import sys
+#!/usr/bin/env python3
+"""
+Analyse experiment directories and write a results CSV, a LaTeX table (.tex)
+and a plain-text table (.txt).
+
+Usage:
+    python analyze.py [--dir DIR] [--collection auto|aws|ripe]
+                      [--monitor auto|process|system|none] [--tz auto|+11:00|Australia/Sydney]
+                      [--csv results.csv] KEYWORD
+
+Every directory in --dir whose name starts with KEYWORD is analysed.
+
+Data collection (--collection, auto-detected by default):
+  aws   experiment.sh: one run per directory. Contains [base].json, [base].txt
+        and [base].csv (with a "Query Time" column). One output row per directory.
+  ripe  experiment-ripe.py: several RIPE Atlas measurements per directory.
+        Contains measurements-[DIRNAME].csv (one row per measurement) and a
+        results CSV per measurement ([label]-[algorithm]-[location]-[ts].csv,
+        one row per Atlas result). One output row per measurement.
+
+Server-side data lives in the resolver directory ("Res" or "Resolver") and
+the nameserver directory ("NS" or "Nameserver"). Downloaded files may carry a
+.resolver / .nameserver suffix (e.g. capture_x.pcap.resolver); both the plain
+and the suffixed names are accepted.
+
+Monitoring (--monitor, auto-detected by default; all directories must use the
+same monitor):
+  process  monitor-process.sh: proc.log (TIME CPU% RSS RX/s TX/s [PIDS]),
+           memory is the RSS in MB.
+  system   monitor-v2.sh: sar logs cpu*.log, mem*.log, net*.log, memory is
+           %memused.
+  none     no monitoring data.
+
+For RIPE directories, one monitoring run covers all measurements, so the
+samples are cut to the time window of each measurement (first to last Atlas
+result). The monitor logs only contain the local wall-clock time of the
+server; its UTC offset is detected by comparing the first monitor sample with
+the creation time of the first measurement, or can be given with --tz.
+"""
+
+import argparse
+import csv
+import glob
+import json
+import math
+import os
 import re
 import statistics
-import os
-import glob
-import csv
-import json
+import struct
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
 
-def analyse_logs(file_path):
-    # Regex to find a decimal number followed by 's' at the end of a line
-    # Matches "0.042425088s" and captures "0.042425088"
-    time_pattern = re.compile(r"(\d+\.\d+)s\s*$")
-    tc_pattern = re.compile(r'NOERROR.*\btc\b') # bit hacky but should work
-    
-    values = []
+RES_DIR_NAMES = ("Res", "Resolver")
+NS_DIR_NAMES = ("NS", "Nameserver")
+COLLECTIONS = ("aws", "ripe")
+MONITORS = ("process", "system", "none")
 
+# columns of the original analyze.py output (kept first and in this order)
+BASE_FIELDS = [
+    'directory', 'count', 'nodnssec', 'domain', 'algorithm', 'client', 'label',
+    'client_rtt_avg', 'client_rtt_std_dev', 'res_rtt_avg', 'res_rtt_std_dev',
+    'avg_cpu_usage', 'top5_avg_cpu_usage', 'avg_mem_usage', 'top5_avg_mem_usage',
+    'net_rx', 'net_tx',
+]
+# additional statistics
+EXTRA_FIELDS = [
+    'collection', 'monitor', 'measurement_id', 'location', 'probes',
+    'results', 'noerror', 'truncated', 'timeouts', 'other_rcode', 'errors', 'success_rate',
+    'client_rtt_median', 'client_rtt_p95', 'client_rtt_min', 'client_rtt_max', 'response_size_avg',
+    'res_rtt_median', 'res_rtt_p95', 'res_queries',
+    'ns_rtt_avg', 'ns_rtt_std_dev', 'ns_rtt_median', 'ns_queries',
+    'max_cpu_usage', 'max_mem_usage', 'mem_unit', 'monitor_samples',
+    'ns_avg_cpu_usage', 'ns_top5_avg_cpu_usage', 'ns_avg_mem_usage', 'ns_net_rx', 'ns_net_tx',
+    'pcap_packets', 'pcap_kbytes',
+    'window_start', 'window_end',
+]
+FIELDS = BASE_FIELDS + EXTRA_FIELDS
+NA = 'N/A'
+
+
+def warn(msg):
+    print(f"Warning: {msg}")
+
+
+def error(msg):
+    print(f"Error: {msg}")
+
+
+# ---------------------------------------------------------------------------
+# generic helpers
+# ---------------------------------------------------------------------------
+
+def find_subdir(directory, names):
+    """Return the subdirectory matching one of `names` (case-insensitive)."""
     try:
-        with open(file_path, 'r') as file:
-            for line in file:
-                if tc_pattern.search(line):
-                    continue
-                match = time_pattern.search(line.strip())
-                if match:
-                    values.append(float(match.group(1)))
-    except FileNotFoundError:
-        print(f"Error: The file '{file_path}' was not found.")
+        entries = [e for e in os.listdir(directory) if os.path.isdir(os.path.join(directory, e))]
+    except OSError:
         return None
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        return None
+    lower = {e.lower(): e for e in entries}
+    found = [lower[n.lower()] for n in names if n.lower() in lower]
+    if len(found) > 1:
+        warn(f"{directory} contains {', '.join(found)}; using {found[0]}")
+    return os.path.join(directory, found[0]) if found else None
 
-    if len(values) <= 2:
-        print("No valid time values found in the file.")
-        return None
-    values = values[1:]
-    
-    count = len(values)
-    avg = statistics.mean(values)
-    std_dev = statistics.stdev(values) if count > 1 else 0.0
 
+def find_data_files(directory, pattern):
+    """Files matching `pattern`, with or without a .resolver/.nameserver
+    (or any other) suffix, e.g. proc.log and proc.log.resolver."""
+    if not directory:
+        return []
+    files = set(glob.glob(os.path.join(directory, pattern)))
+    files |= set(glob.glob(os.path.join(directory, pattern + ".*")))
+    return sorted(f for f in files if os.path.isfile(f))
+
+
+def one_data_file(directory, pattern, what):
+    files = find_data_files(directory, pattern)
+    if not files:
+        return None
+    if len(files) > 1:
+        error(f"Expected exactly one {what} file in {directory}, found {len(files)}: "
+              f"{', '.join(os.path.basename(f) for f in files)}")
+        return None
+    return files[0]
+
+
+def to_float(value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def is_true(value):
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def percentile(sorted_values, p):
+    """Linear interpolation between closest ranks (same as numpy's default)."""
+    if not sorted_values:
+        return None
+    k = (len(sorted_values) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (k - lo)
+
+
+def describe(values):
+    """Summary statistics of a list of numbers, or None if it is empty."""
+    if not values:
+        return None
+    s = sorted(values)
     return {
-        "avg": round(avg * 1000, 2),
-        "std_dev": round(std_dev * 1000, 2),
-        "count": count
+        "count": len(s),
+        "mean": statistics.mean(s),
+        "std": statistics.stdev(s) if len(s) > 1 else 0.0,
+        "median": statistics.median(s),
+        "p95": percentile(s, 95),
+        "min": s[0],
+        "max": s[-1],
     }
 
-def find_csv_and_calculate_stats(directory):
-    """Find a CSV file in the directory and calculate statistics on the 'Query Time' column."""
-    csv_files = glob.glob(os.path.join(directory, "*.csv"))
-    
-    if len(csv_files) != 1:
-        print(f"Error: Expected exactly one CSV file in {directory}, found {len(csv_files)}.")
-        return None
-    
-    csv_file = csv_files[0]
-    
-    try:
-        with open(csv_file, 'r') as file:
-            reader = csv.reader(file)
-            headers = next(reader)
-            
-            if "Query Time" not in headers:
-                print(f"Error: CSV file {csv_file} does not contain a 'Query Time' column.")
-                return None
-            
-            query_time_index = headers.index("Query Time")
-            values = []
-            
-            for i, row in enumerate(reader):
-                if i >= 1:  # Skip the first value (start from row 3)
-                    try:
-                        values.append(float(row[query_time_index]))
-                    except (ValueError, IndexError):
-                        continue
-    except Exception as e:
-        print(f"Error reading CSV file {csv_file}: {e}")
-        return None
-    
-    if len(values) < 2:
-        print(f"Error: Not enough data points in {csv_file}.")
-        return None
-    
-    avg = round(statistics.mean(values), 2)
-    std_dev = round(statistics.stdev(values), 2)
-    
-    return {"avg_query_time": avg, "std_dev_query_time": std_dev}
 
-def parse_proc_log(directory):
-    """Parse a per-process proc.log (monitor-process.sh) in the 'Res' subdirectory.
+def r2(value):
+    return round(value, 2) if isinstance(value, (int, float)) and value is not None else NA
 
-    Lines look like:  14:00:01   0.5%   12.3MB    100kB/s     50kB/s
-    (TIME CPU% RSS RX/s TX/s), sampled every --monitor-interval seconds (1s by
-    default) — much finer granularity than sar. Downloaded copies carry a
-    suffix (e.g. proc.log.resolver), hence the glob."""
-    res_dir = os.path.join(directory, "Res")
-    proc_files = glob.glob(os.path.join(res_dir, "proc.log*"))
-    if not proc_files:
+
+def fmt_epoch(epoch):
+    if epoch is None:
+        return NA
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ---------------------------------------------------------------------------
+# wall-clock handling of monitor logs
+# ---------------------------------------------------------------------------
+
+def parse_clock(tokens):
+    """Parse 'HH:MM:SS' (optionally followed by AM/PM, as sar prints in some
+    locales). Returns (seconds of day, number of tokens used) or None."""
+    if not tokens:
         return None
-    cpu_values, mem_values, rx_values, tx_values = [], [], [], []
-    with open(proc_files[0], 'r') as file:
+    m = re.match(r"^(\d{1,2}):(\d{2}):(\d{2})$", tokens[0])
+    if not m:
+        return None
+    h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    used = 1
+    if len(tokens) > 1 and tokens[1].upper() in ("AM", "PM"):
+        ampm = tokens[1].upper()
+        h = h % 12 + (12 if ampm == "PM" else 0)
+        used = 2
+    return h * 3600 + mi * 60 + s, used
+
+
+class Clock:
+    """Turn time-of-day values into monotonic seconds, handling midnight."""
+
+    def __init__(self):
+        self.prev = None
+        self.day = 0
+
+    def __call__(self, sod):
+        if self.prev is not None and sod < self.prev - 43200:
+            self.day += 1
+        self.prev = sod
+        return sod + self.day * 86400
+
+
+def parse_tz(tz, anchor_epoch):
+    """UTC offset in seconds for 'UTC', '+11', '+11:00', '-0530' or an IANA name."""
+    if tz.upper() in ("UTC", "Z", "GMT"):
+        return 0
+    m = re.match(r"^([+-])(\d{1,2}):?(\d{2})?$", tz)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return sign * (int(m.group(2)) * 3600 + int(m.group(3) or 0) * 60)
+    from zoneinfo import ZoneInfo  # python >= 3.9
+    when = datetime.fromtimestamp(anchor_epoch, timezone.utc)
+    return int(ZoneInfo(tz).utcoffset(when.replace(tzinfo=None)).total_seconds())
+
+
+def fmt_offset(offset):
+    sign = "+" if offset >= 0 else "-"
+    offset = abs(offset)
+    return f"UTC{sign}{offset // 3600:02d}:{offset % 3600 // 60:02d}"
+
+
+def align_monitor(monitor, anchor_epoch, tz, node):
+    """Attach a function mapping a UTC epoch onto the monitor's time axis.
+
+    anchor_epoch: creation time of the first measurement; the monitor is
+    started just before it, which is used to detect the UTC offset."""
+    first = monitor["first"]
+    if tz == "auto":
+        diff = first - anchor_epoch % 86400
+        diff = (diff + 43200) % 86400 - 43200
+        offset = int(round(diff / 900.0)) * 900
+        if abs(diff - offset) > 300:
+            warn(f"{node} monitoring started {abs(diff - offset):.0f}s away from the first "
+                 f"measurement; the detected time zone ({fmt_offset(offset)}) may be wrong, "
+                 f"use --tz")
+        how = "auto-detected"
+    else:
+        offset = parse_tz(tz, anchor_epoch)
+        how = "--tz"
+    local_anchor = anchor_epoch + offset
+    base = local_anchor // 86400 * 86400
+    day0 = min((base + k * 86400 for k in (-1, 0, 1)),
+               key=lambda d: abs(d + first - local_anchor))
+    monitor["to_local"] = lambda epoch: epoch + offset - day0
+    monitor["start_epoch"] = day0 - offset + first
+    monitor["end_epoch"] = day0 - offset + monitor["last"]
+    print(f"  {node} monitor clock: {fmt_offset(offset)} ({how}), samples "
+          f"{fmt_epoch(monitor['start_epoch'])} -> {fmt_epoch(monitor['end_epoch'])}")
+
+
+# ---------------------------------------------------------------------------
+# monitoring data
+# ---------------------------------------------------------------------------
+
+def detect_monitor(node_dir):
+    """'process', 'system', 'none' or 'ambiguous' for a Res/NS directory."""
+    has_proc = bool(find_data_files(node_dir, "proc.log"))
+    has_sar = any(find_data_files(node_dir, p) for p in ("cpu*.log", "mem*.log", "net*.log"))
+    if has_proc and has_sar:
+        return "ambiguous"
+    return "process" if has_proc else "system" if has_sar else "none"
+
+
+def _new_monitor(source, mem_unit):
+    return {"series": {"cpu": [], "mem": [], "rx": [], "tx": []},
+            "averages": {}, "source": source, "mem_unit": mem_unit}
+
+
+def _finish_monitor(monitor):
+    times = [t for series in monitor["series"].values() for t, _ in series]
+    if not times:
+        return None
+    monitor["first"], monitor["last"] = min(times), max(times)
+    return monitor
+
+
+def load_proc_log(node_dir):
+    """Parse proc.log written by monitor-process.sh.
+
+    Lines look like:  16:28:21   0.01%    59.30MB      17.90kB/s      21.75kB/s  1229652
+    (TIME CPU% RSS RX/s TX/s PIDS), sampled every --monitor-interval seconds."""
+    path = one_data_file(node_dir, "proc.log", "proc.log")
+    if path is None:
+        return None
+    monitor = _new_monitor("proc.log (per-process)", "MB")
+    clock = Clock()
+    with open(path, 'r') as file:
         for line in file:
             parts = line.split()
             if len(parts) < 5 or parts[0] == "TIME":
                 continue
+            parsed = parse_clock(parts[:1])
+            if parsed is None:
+                continue
             try:
-                cpu = float(parts[1].rstrip('%'))
-                mem = float(parts[2].rstrip('MB'))
-                rx = float(parts[3].replace('kB/s', ''))
-                tx = float(parts[4].replace('kB/s', ''))
+                values = {
+                    "cpu": float(parts[1].rstrip('%')),
+                    "mem": float(parts[2].replace('MB', '')),
+                    "rx": float(parts[3].replace('kB/s', '')),
+                    "tx": float(parts[4].replace('kB/s', '')),
+                }
             except ValueError:
                 continue
-            cpu_values.append(cpu)
-            mem_values.append(mem)
-            rx_values.append(rx)
-            tx_values.append(tx)
-    if not cpu_values:
-        return None
-    # average rate over the whole run (not just the last sample)
-    net = (round(statistics.mean(rx_values), 2), round(statistics.mean(tx_values), 2))
-    return {"cpu_values": cpu_values, "mem_values_rss_mb": mem_values, "net_rx_tx": net}
+            t = clock(parsed[0])
+            for metric, value in values.items():
+                monitor["series"][metric].append((t, value))
+    return _finish_monitor(monitor)
 
 
-def parse_cpu_log(directory):
-    """Parse CPU usage from the 'Res' subdirectory.
+def parse_sar(path, wanted, monitor):
+    """Parse a sar text report into monitor["series"] / monitor["averages"].
 
-    Prefers the per-process proc.log (monitor-process.sh); falls back to the
-    sar cpu log. CPU% is computed as 100 - %idle (sar's %user column is ~0 for
-    a mostly idle resolver, which made everything look like 0.0%)."""
-    res_dir = os.path.join(directory, "Res")
-    if not os.path.exists(res_dir):
-        print(f"Error: 'Res' subdirectory not found in {directory}.")
-        return None
-
-    proc = parse_proc_log(directory)
-    if proc is not None:
-        cpu_values = proc["cpu_values"]
-        overall_avg = statistics.mean(cpu_values)
-        sorted_values = sorted(cpu_values, reverse=True)
-        top5_avg = statistics.mean(sorted_values[:5]) if len(sorted_values) >= 5 else overall_avg
-        return {
-            "avg_cpu_usage": round(overall_avg, 2),
-            "top5_avg_cpu_usage": round(top5_avg, 2),
-            "cpu_values": cpu_values,
-            "source": "proc.log (per-process)"
-        }
-
-    cpu_files = glob.glob(os.path.join(res_dir, "cpu*.log*"))
-
-    if len(cpu_files) != 1:
-        print(f"Error: Expected exactly one CPU log file in {res_dir}, found {len(cpu_files)}.")
-        return None
-
-    cpu_file = cpu_files[0]
-
-    try:
-        with open(cpu_file, 'r') as file:
-            cpu_values = []
-            for line in file:
-                parts = line.split()
-                if len(parts) < 8:
+    wanted: {metric: (column name, transform)}. Columns are looked up by name in
+    the last header line, so 12h (AM/PM) timestamps and other sar versions work.
+    """
+    header = None
+    clock = Clock()
+    with open(path, 'r') as file:
+        for line in file:
+            parts = line.split()
+            if not parts:
+                continue
+            is_avg = parts[0] == "Average:"
+            if is_avg:
+                cols, t = parts[1:], None
+            else:
+                parsed = parse_clock(parts)
+                if parsed is None:
+                    continue  # "Linux ..." banner
+                cols = parts[parsed[1]:]
+            if any(c.startswith('%') or c in ("IFACE", "CPU", "kbmemfree") for c in cols) \
+                    and all(to_float(c) is None for c in cols):
+                header = cols
+                continue
+            if header is None or len(cols) != len(header):
+                continue  # e.g. LINUX RESTART
+            row = dict(zip(header, cols))
+            if not is_avg:
+                t = clock(parsed[0])
+            for metric, (column, transform) in wanted.items():
+                value = to_float(row.get(column))
+                if value is None:
                     continue
-                if line.startswith("Average:"):
-                    avg_cpu = 100.0 - float(parts[-1])  # 100 - %idle
-                elif parts[-1] == "%idle":
-                    continue  # header line
+                if is_avg:
+                    monitor["averages"].setdefault(metric, transform(value))
                 else:
-                    try:
-                        cpu_values.append(100.0 - float(parts[-1]))  # 100 - %idle
-                    except ValueError as e:
-                        print("cannot parse %s, error %s" % (parts[-1], e))
-                        continue
+                    monitor["series"][metric].append((t, transform(value)))
 
-            if not cpu_values:
-                print(f"Error: No CPU values found in {cpu_file}.")
-                return None
 
-            # Calculate overall average
-            overall_avg = avg_cpu if 'avg_cpu' in locals() else statistics.mean(cpu_values)
+def load_sar_logs(node_dir):
+    """Parse the sar cpu/mem/net logs written by monitor-v2.sh.
 
-            # Calculate average of top 5 values
-            sorted_values = sorted(cpu_values, reverse=True)
-            top5_avg = statistics.mean(sorted_values[:5]) if len(sorted_values) >= 5 else overall_avg
+    CPU% = 100 - %idle (sar's %user is ~0 for a mostly idle resolver),
+    memory = %memused, network = rxkB/s and txkB/s."""
+    monitor = _new_monitor("sar (system-wide)", "%")
+    specs = [
+        ("cpu*.log", "CPU", {"cpu": ("%idle", lambda v: 100.0 - v)}),
+        ("mem*.log", "memory", {"mem": ("%memused", lambda v: v)}),
+        ("net*.log", "network", {"rx": ("rxkB/s", lambda v: v), "tx": ("txkB/s", lambda v: v)}),
+    ]
+    for pattern, what, wanted in specs:
+        path = one_data_file(node_dir, pattern, f"{what} log")
+        if path is None:
+            continue
+        try:
+            parse_sar(path, wanted, monitor)
+        except Exception as e:
+            error(f"reading {what} log file {path}: {e}")
+        if not any(monitor["series"][m] for m in wanted):
+            error(f"No {what} values found in {path}.")
+    return _finish_monitor(monitor)
 
-            return {
-                "avg_cpu_usage": round(overall_avg, 2),
-                "top5_avg_cpu_usage": round(top5_avg, 2),
-                "cpu_values": cpu_values,
-                "source": "sar (100-%idle)"
-            }
-    except Exception as e:
-        print(f"Error reading CPU log file {cpu_file}: {e}")
+
+def load_monitor(node_dir, mode, label):
+    if node_dir is None or mode == "none":
         return None
+    if label == "nameserver" and detect_monitor(node_dir) == "none":
+        return None  # nameserver not monitored
+    monitor = load_proc_log(node_dir) if mode == "process" else load_sar_logs(node_dir)
+    if monitor is None:
+        warn(f"no {mode} monitoring data found in {node_dir}")
+    return monitor
 
-    print(f"Error: Could not parse CPU log file {cpu_file}.")
-    return None
 
-def parse_mem_log(directory):
-    """Parse the memory log file in the 'Res' subdirectory and extract all % memused values."""
-    res_dir = os.path.join(directory, "Res")
-    if not os.path.exists(res_dir):
-        print(f"Error: 'Res' subdirectory not found in {directory}.")
-        return None
-    
-    mem_files = glob.glob(os.path.join(res_dir, "mem*.log*"))
-    
-    if len(mem_files) != 1:
-        print(f"Error: Expected exactly one memory log file in {res_dir}, found {len(mem_files)}.")
-        return None
-    
-    mem_file = mem_files[0]
-    
-    try:
-        with open(mem_file, 'r') as file:
-            mem_values = []
-            for line in file:
-                if line.startswith("Average:"):
-                    parts = line.split()
-                    if len(parts) >= 10:
-                        avg_mem = float(parts[4])
-                else:
-                    # Extract all %mem values (e.g., %mem)
-                    parts = line.split()
-                    if len(parts) >= 5:
-                        try:
-                            mem_values.append(float(parts[4]))
-                        except ValueError:
-                            continue
-
-            if not mem_values:
-                print(f"Error: No memory values found in {mem_file}.")
-                return None
-
-            # Calculate overall average
-            overall_avg = avg_mem if 'avg_mem' in locals() else statistics.mean(mem_values)
-
-            # Calculate average of top 5 values
-            sorted_values = sorted(mem_values, reverse=True)
-            top5_avg = statistics.mean(sorted_values[:5]) if len(sorted_values) >= 5 else overall_avg
-
-            return {
-                "avg_mem_usage": round(overall_avg, 2),
-                "top5_avg_mem_usage": round(top5_avg, 2),
-                "mem_values": mem_values
-            }
-    except Exception as e:
-        print(f"Error reading memory log file {mem_file}: {e}")
-        return None
-    
-    print(f"Error: Could not parse memory log file {mem_file}.")
-    return None
-
-def parse_net_log(directory):
-    """Parse rx/tx (kBps) from the 'Res' subdirectory.
-
-    Prefers the per-process proc.log (monitor-process.sh, RX/s and TX/s
-    columns); falls back to the sar net log."""
-    res_dir = os.path.join(directory, "Res")
-    if not os.path.exists(res_dir):
-        print(f"Error: 'Res' subdirectory not found in {directory}.")
-        return None
-
-    proc = parse_proc_log(directory)
-    if proc is not None and proc.get("net_rx_tx") is not None:
-        rx, tx = proc["net_rx_tx"]
-        return f"{rx}/{tx}"
-
-    net_files = glob.glob(os.path.join(res_dir, "net*.log*"))
-    
-    if len(net_files) != 1:
-        print(f"Error: Expected exactly one network log file in {res_dir}, found {len(net_files)}.")
-        return None
-    
-    net_file = net_files[0]
-    
-    try:
-        with open(net_file, 'r') as file:
-            for line in file:
-                if line.startswith("Average:") and not re.search(r"Average:.*IFACE", line):
-                    parts = line.split()
-                    # Average:        IFACE   rxpck/s   txpck/s    rxkB/s    txkB/s   rxcmp/s   txcmp/s  rxmcst/s   %ifutil
-                    # Average:         ens5     44.53     44.60     13.96      9.36      0.00      0.00      0.00      0.00
-                    if len(parts) >= 10:
-                        rx = round(float(parts[4]), 2)  # rxkB/s
-                        tx = round(float(parts[5]), 2)  # txkB/s
-                        return f"{rx}/{tx}"
-    except Exception as e:
-        print(f"Error reading network log file {net_file}: {e}")
-        return None
-    
-    print(f"Error: Could not parse network log file {net_file}.")
-    return None
-
-def parse_coredns_log(directory):
-    """Parse the coredns.txt file in the 'Res' subdirectory."""
-    res_dir = os.path.join(directory, "Res")
-    if not os.path.exists(res_dir):
-        print(f"Error: 'Res' subdirectory not found in {directory}.")
-        return None
-    
-    coredns_files = glob.glob(os.path.join(res_dir, "coredns.txt*"))
-    if not coredns_files:
-        print(f"Error: 'coredns.txt' file not found in {res_dir}.")
-        return None
-    coredns_file = coredns_files[0]
-    
-    coredns_stats = analyse_logs(coredns_file)
-    if coredns_stats:
-        return {
-            "res_rtt_avg": coredns_stats["avg"],
-            "res_rtt_std_dev": coredns_stats["std_dev"]
+def summarize_monitor(monitor, window=None):
+    """avg/top5/max per metric, optionally only for samples inside `window`
+    (start, end) in UTC epoch seconds. Without a window, sar's own Average
+    line is used for the average (as before)."""
+    if monitor is None:
+        return {}
+    local = None
+    if window is not None:
+        to_local = monitor.get("to_local")
+        if to_local is None:
+            return {}
+        local = (to_local(window[0]), to_local(window[1]))
+    out = {}
+    for metric, series in monitor["series"].items():
+        values = [v for t, v in series if local is None or local[0] <= t <= local[1]]
+        if not values:
+            continue
+        avg = monitor["averages"][metric] if local is None and metric in monitor["averages"] \
+            else statistics.mean(values)
+        top = sorted(values, reverse=True)
+        out[metric] = {
+            "avg": avg,
+            "top5": statistics.mean(top[:5]) if len(top) >= 5 else avg,
+            "max": top[0],
+            "samples": len(values),
         }
-    return None
+    return out
 
-def analyse_directory(directory):
-    """Analyse a single directory and return statistics."""
-    stats = {}
-    
-    # Calculate CSV statistics
-    csv_stats = find_csv_and_calculate_stats(directory)
-    if csv_stats:
-        stats.update(csv_stats)
-    
-    # Parse CPU log
-    cpu_data = parse_cpu_log(directory)
-    if cpu_data is not None:
-        stats["avg_cpu_usage"] = cpu_data["avg_cpu_usage"]
-        stats["top5_avg_cpu_usage"] = cpu_data["top5_avg_cpu_usage"]
-        stats["cpu_values"] = cpu_data["cpu_values"]
 
-    # Parse memory log
-    mem_data = parse_mem_log(directory)
-    if mem_data is not None:
-        stats["avg_mem_usage"] = mem_data["avg_mem_usage"]
-        stats["top5_avg_mem_usage"] = mem_data["top5_avg_mem_usage"]
-        stats["mem_values"] = mem_data["mem_values"]
+# ---------------------------------------------------------------------------
+# coredns query log and pcap
+# ---------------------------------------------------------------------------
 
-    # Parse network log
-    net_usage = parse_net_log(directory)
-    if net_usage is not None:
-        stats["net_rx_tx"] = net_usage
-    
-    # Parse coredns log
-    coredns_stats = parse_coredns_log(directory)
-    if coredns_stats:
-        stats.update(coredns_stats)
-    
-    return stats
+DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)s\s*$")
+TC_RE = re.compile(r'NOERROR.*\btc\b')  # truncated answers
+QNAME_RE = re.compile(r'"\S+ IN (\S+) ')
 
-# load_json loads the json file and does a sanity check to make sure the results are correct
-# 1. check if there is only one json file
-# 2. check if is a txt file and csv file with the same name
-# 3. check if Res has five files: coredns.txt, cpu*.log, net*.log, mem*.log, and *.pcap (TBD)
-# 4. check if NS has three files: cpu*.log, net*.log, and mem*.log (TBD)
-# 5. check if the PCAP file in Res contains the Algorithm name and Client in its name (TBD)
-# 6. check if the label value in the json file is included in the file names as well
+
+def load_coredns_log(node_dir):
+    """[(qname, duration in ms)] from coredns.txt (truncated answers skipped)."""
+    path = one_data_file(node_dir, "coredns.txt", "coredns.txt")
+    if path is None:
+        return None
+    entries = []
+    with open(path, 'r', errors='replace') as file:
+        for line in file:
+            if TC_RE.search(line):
+                continue
+            m = DURATION_RE.search(line.strip())
+            if not m:
+                continue
+            q = QNAME_RE.search(line)
+            qname = q.group(1).lower().rstrip('.') if q else ""
+            entries.append((qname, float(m.group(1)) * 1000))
+    return entries
+
+
+def coredns_stats(entries, domain=None):
+    """RTT statistics of the coredns log.
+
+    Without a domain (AWS): all queries, the first (warm-up) query dropped.
+    With a domain (RIPE): only queries for that zone, the warm-up query
+    (test.<domain>) of experiment-ripe.py excluded."""
+    if not entries:
+        return None
+    if domain:
+        domain = domain.lower().rstrip('.')
+        values = [ms for q, ms in entries
+                  if (q == domain or q.endswith('.' + domain)) and q != "test." + domain]
+    else:
+        values = [ms for _, ms in entries]
+        if len(values) <= 2:
+            return None
+        values = values[1:]
+    return describe(values)
+
+
+def load_pcap(node_dir):
+    """[(epoch, wire length)] of every packet in the capture (classic pcap)."""
+    path = one_data_file(node_dir, "*.pcap", "pcap")
+    if path is None:
+        return None
+    packets = []
+    with open(path, 'rb') as f:
+        magic = f.read(24)[:4]
+        formats = {b'\xd4\xc3\xb2\xa1': ('<', 1e6), b'\x4d\x3c\xb2\xa1': ('<', 1e9),
+                   b'\xa1\xb2\xc3\xd4': ('>', 1e6), b'\xa1\xb2\x3c\x4d': ('>', 1e9)}
+        if magic not in formats:
+            warn(f"{path} is not a classic pcap file (pcapng?), skipping")
+            return None
+        endian, frac = formats[magic]
+        record = struct.Struct(endian + 'IIII')
+        while True:
+            header = f.read(16)
+            if len(header) < 16:
+                break
+            sec, sub, incl, orig = record.unpack(header)
+            f.seek(incl, 1)
+            packets.append((sec + sub / frac, orig))
+    return packets
+
+
+def pcap_stats(packets, window=None):
+    if packets is None:
+        return None
+    sel = [n for t, n in packets if window is None or window[0] <= t <= window[1]]
+    return {"packets": len(sel), "kbytes": sum(sel) / 1024.0}
+
+
+# ---------------------------------------------------------------------------
+# server side (resolver / nameserver)
+# ---------------------------------------------------------------------------
+
+def load_node(directory, names, mode, label):
+    node_dir = find_subdir(directory, names)
+    if node_dir is None:
+        return None
+    return {
+        "dir": node_dir,
+        "label": label,
+        "monitor": load_monitor(node_dir, mode, label),
+        "coredns": load_coredns_log(node_dir),
+        "pcap": load_pcap(node_dir) if label == "resolver" else None,
+    }
+
+
+def server_stats(res, ns, window=None, domain=None):
+    """Monitoring, coredns and pcap statistics as output columns."""
+    row = {}
+    if res is not None:
+        rtt = coredns_stats(res["coredns"], domain)
+        if rtt:
+            row.update(res_rtt_avg=r2(rtt["mean"]), res_rtt_std_dev=r2(rtt["std"]),
+                       res_rtt_median=r2(rtt["median"]), res_rtt_p95=r2(rtt["p95"]),
+                       res_queries=rtt["count"])
+        mon = summarize_monitor(res["monitor"], window)
+        if res["monitor"] is not None and window is not None and not mon:
+            warn(f"no resolver monitoring samples between {fmt_epoch(window[0])} "
+                 f"and {fmt_epoch(window[1])}")
+        if "cpu" in mon:
+            row.update(avg_cpu_usage=r2(mon["cpu"]["avg"]), top5_avg_cpu_usage=r2(mon["cpu"]["top5"]),
+                       max_cpu_usage=r2(mon["cpu"]["max"]), monitor_samples=mon["cpu"]["samples"])
+        if "mem" in mon:
+            row.update(avg_mem_usage=r2(mon["mem"]["avg"]), top5_avg_mem_usage=r2(mon["mem"]["top5"]),
+                       max_mem_usage=r2(mon["mem"]["max"]))
+        if res["monitor"] is not None:
+            row["mem_unit"] = res["monitor"]["mem_unit"]
+        if "rx" in mon and "tx" in mon:
+            row.update(net_rx=r2(mon["rx"]["avg"]), net_tx=r2(mon["tx"]["avg"]))
+        pcap = pcap_stats(res["pcap"], window)
+        if pcap is not None:
+            row.update(pcap_packets=pcap["packets"], pcap_kbytes=r2(pcap["kbytes"]))
+    if ns is not None:
+        rtt = coredns_stats(ns["coredns"], domain)
+        if rtt:
+            row.update(ns_rtt_avg=r2(rtt["mean"]), ns_rtt_std_dev=r2(rtt["std"]),
+                       ns_rtt_median=r2(rtt["median"]), ns_queries=rtt["count"])
+        mon = summarize_monitor(ns["monitor"], window)
+        if "cpu" in mon:
+            row.update(ns_avg_cpu_usage=r2(mon["cpu"]["avg"]), ns_top5_avg_cpu_usage=r2(mon["cpu"]["top5"]))
+        if "mem" in mon:
+            row["ns_avg_mem_usage"] = r2(mon["mem"]["avg"])
+        if "rx" in mon and "tx" in mon:
+            row.update(ns_net_rx=r2(mon["rx"]["avg"]), ns_net_tx=r2(mon["tx"]["avg"]))
+    return row
+
+
+# ---------------------------------------------------------------------------
+# collection detection
+# ---------------------------------------------------------------------------
+
+def experiment_jsons(directory):
+    """JSON files describing the run (not the downloaded config.*.json)."""
+    return sorted(f for f in glob.glob(os.path.join(directory, "*.json"))
+                  if not os.path.basename(f).startswith("config"))
+
+
+def detect_collection(directory):
+    """'ripe', 'aws' or 'unknown'."""
+    if glob.glob(os.path.join(directory, "measurements-*.csv")):
+        return "ripe"
+    for path in experiment_jsons(directory):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if isinstance(data, dict) and "measurements" in data:
+            return "ripe"  # older RIPE runs without measurements-*.csv
+    for path in glob.glob(os.path.join(directory, "*.csv")):
+        with open(path, newline='') as f:
+            if "Query Time" in next(csv.reader(f), []):
+                return "aws"
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# AWS (experiment.sh)
+# ---------------------------------------------------------------------------
+
 def load_json(directory):
-    json_files = glob.glob(os.path.join(directory, "*.json"))
+    """Load [base].json and check the run is complete:
+    1. exactly one json file (besides config.*.json)
+    2. a txt and csv file with the same name
+    3. the label of the json file is part of the file names."""
+    json_files = experiment_jsons(directory)
     if len(json_files) != 1:
-        print(f"Error: Expected exactly one JSON file in {directory}, found {len(json_files)}.")
-        sys.exit(1)
+        error(f"Expected exactly one JSON file in {directory}, found {len(json_files)}.")
+        return None, None
     json_file = json_files[0]
     base_name = os.path.splitext(os.path.basename(json_file))[0]
     if not (os.path.exists(os.path.join(directory, f"{base_name}.txt")) and
             os.path.exists(os.path.join(directory, f"{base_name}.csv"))):
-        print(f"Error: Missing corresponding .txt or .csv file for {json_file}")
-        sys.exit(1)
-    json_data = {}
-    if os.path.exists(json_file):
+        error(f"Missing corresponding .txt or .csv file for {json_file}")
+        return None, None
+    try:
+        with open(json_file, 'r') as f:
+            json_data = json.load(f)
+    except Exception as e:
+        error(f"reading JSON file {json_file}: {e}")
+        return None, None
+    if str(json_data.get('label', '')).lower() not in base_name.lower():
+        error(f"Label '{json_data.get('label')}' not found in base name '{base_name}'")
+        return None, None
+    return json_data, os.path.join(directory, f"{base_name}.csv")
+
+
+def aws_client_stats(csv_file):
+    """Query Time statistics (ms) of experiment.sh's CSV, first (warm-up) query skipped."""
+    values, statuses = [], []
+    try:
+        with open(csv_file, 'r', newline='') as file:
+            reader = csv.reader(file)
+            headers = next(reader)
+            if "Query Time" not in headers:
+                error(f"CSV file {csv_file} does not contain a 'Query Time' column.")
+                return None
+            qi = headers.index("Query Time")
+            si = headers.index("Status") if "Status" in headers else None
+            for i, row in enumerate(reader):
+                if i < 1:
+                    continue  # warm-up query
+                if si is not None and si < len(row):
+                    statuses.append(row[si])
+                value = to_float(row[qi]) if qi < len(row) else None
+                if value is not None:
+                    values.append(value)
+    except Exception as e:
+        error(f"reading CSV file {csv_file}: {e}")
+        return None
+    if len(values) < 2:
+        error(f"Not enough data points in {csv_file}.")
+        return None
+    stats = describe(values)
+    out = {
+        "client_rtt_avg": r2(stats["mean"]), "client_rtt_std_dev": r2(stats["std"]),
+        "client_rtt_median": r2(stats["median"]), "client_rtt_p95": r2(stats["p95"]),
+        "client_rtt_min": r2(stats["min"]), "client_rtt_max": r2(stats["max"]),
+    }
+    if statuses:
+        noerror = sum(1 for s in statuses if s == "NOERROR")
+        out.update(results=len(statuses), noerror=noerror,
+                   timeouts=sum(1 for s in statuses if s == ""),
+                   other_rcode=sum(1 for s in statuses if s not in ("", "NOERROR")),
+                   success_rate=r2(noerror / len(statuses) * 100))
+    return out
+
+
+def analyse_aws(directory, mode):
+    json_data, csv_file = load_json(directory)
+    if json_data is None:
+        return []
+    row = {
+        'directory': os.path.basename(os.path.normpath(directory)),
+        'collection': 'aws',
+        'monitor': mode,
+        'count': json_data.get('count', NA),
+        'nodnssec': json_data.get('nodnssec', NA),
+        'domain': json_data.get('domain', NA),
+        'algorithm': json_data.get('algorithm', NA),
+        'client': json_data.get('client', NA),
+        'label': json_data.get('label', NA),
+    }
+    client = aws_client_stats(csv_file)
+    if client:
+        row.update(client)
+    res = load_node(directory, RES_DIR_NAMES, mode, "resolver")
+    ns = load_node(directory, NS_DIR_NAMES, mode, "nameserver")
+    if res is None:
+        error(f"resolver subdirectory ({' or '.join(RES_DIR_NAMES)}) not found in {directory}.")
+    row.update(server_stats(res, ns))
+    return [row]
+
+
+# ---------------------------------------------------------------------------
+# RIPE (experiment-ripe.py)
+# ---------------------------------------------------------------------------
+
+def parse_description(description):
+    """{"label", "algorithm", "strategy"} from '[Hydra DNS] {...}'."""
+    start, end = description.find('{'), description.rfind('}') + 1
+    if start == -1 or end <= start:
+        return {}
+    try:
+        return json.loads(description[start:end])
+    except json.JSONDecodeError:
+        return {}
+
+
+def query_zone(query_argument):
+    """'$p.falcon512-sydney.hydra-dns.au.' -> 'falcon512-sydney.hydra-dns.au'
+    (labels with macros or iteration prefixes are dropped)."""
+    labels = [l for l in str(query_argument or "").strip('.').split('.') if l]
+    while labels and '$' in labels[0]:
+        labels = labels[1:]
+    return '.'.join(labels)
+
+
+def load_ripe_measurements(directory):
+    """Measurement metadata, from measurements-*.csv (or, for older runs, the
+    measurement ids in the experiment json)."""
+    files = sorted(glob.glob(os.path.join(directory, "measurements-*.csv")))
+    measurements = []
+    if files:
+        if len(files) > 1:
+            warn(f"{len(files)} measurements CSVs in {directory}, using all of them")
+        for path in files:
+            with open(path, newline='') as f:
+                for row in csv.DictReader(f):
+                    desc = parse_description(row.get("description", ""))
+                    measurements.append({
+                        "id": row.get("id") or row.get("group_id"),
+                        "algorithm": desc.get("algorithm") or NA,
+                        "location": desc.get("strategy") or NA,
+                        "label": desc.get("label") or row.get("label") or NA,
+                        "protocol": row.get("protocol") or NA,
+                        "tls": is_true(row.get("tls")),
+                        "do_bit": is_true(row.get("set_do_bit")),
+                        "zone": query_zone(row.get("query_argument")),
+                        "probes": row.get("probes_scheduled") or row.get("participant_count"),
+                        "creation_time": to_float(row.get("creation_time")),
+                        "start_time": to_float(row.get("start_time")),
+                        "stop_time": to_float(row.get("stop_time")),
+                        "timeout": (to_float(row.get("timeout")) or 5000) / 1000.0,
+                        "status": row.get("status.name", ""),
+                    })
+        return measurements
+    for path in experiment_jsons(directory):
         try:
-            with open(json_file, 'r') as f:
-                json_data = json.load(f)
-        except Exception as e:
-            print(f"Error reading JSON file {json_file}: {e}")
-    # check 6
-    if not json_data['label'].lower() in base_name.lower():
-        print(f"Error: Label '{json_data['label']}' not found in base name '{base_name}'")
-        sys.exit(1)
-    # check 5
-    return json_data
-def analyse_directories(keyword, base_dir=".", csv_output="results.csv"):
-    """Find directories starting with the keyword and analyse them."""
-    directories = [d for d in os.listdir(base_dir) if os.path.isdir(os.path.join(base_dir, d)) and d.startswith(keyword)]
-    
-    if not directories:
-        print(f"Error: No directories found starting with '{keyword}' in {base_dir}.")
-        return
-    
-    results = []
+            with open(path) as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        for msm_id in data.get("measurements", []) if isinstance(data, dict) else []:
+            measurements.append({"id": str(msm_id), "label": data.get("label", NA),
+                                 "do_bit": None, "timeout": 5.0})
+    if measurements:
+        warn(f"no measurements-*.csv in {directory}; using the measurement ids of the json "
+             f"file and the metadata in the results")
+    return measurements
 
-    for directory in directories:
-        print(f"\nAnalysing directory: {directory}")
-        stats = analyse_directory(os.path.join(base_dir, directory))
-        
-        # Read JSON file
-        json_data = load_json(os.path.join(base_dir, directory))
 
-        if stats:
-            print("Statistics:")
-            for key, value in stats.items():
-                print(f"  {key}: {value}")
+def load_ripe_results(directory):
+    """All Atlas results in the directory's results CSVs, grouped by msm_id.
+    The combined CSV repeats the rows of the per-combination CSVs, so rows
+    are de-duplicated. Also returns which files hold which measurement."""
+    rows_by_msm = defaultdict(list)
+    files_by_msm = defaultdict(set)
+    seen = set()
+    for path in sorted(glob.glob(os.path.join(directory, "*.csv"))):
+        if os.path.basename(path).startswith("measurements-"):
+            continue
+        with open(path, newline='') as f:
+            reader = csv.DictReader(f)
+            if not reader.fieldnames or "msm_id" not in reader.fieldnames:
+                continue
+            for row in reader:
+                msm = row.get("msm_id", "")
+                files_by_msm[msm].add(os.path.basename(path))
+                key = (msm, row.get("prb_id"), row.get("timestamp"), row.get("from"),
+                       row.get("result.ID"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows_by_msm[msm].append(row)
+    return rows_by_msm, files_by_msm
 
-            # Prepare data for CSV
-            client_rtt_avg = stats.get('avg_query_time', 'N/A')
-            client_rtt_std_dev = stats.get('std_dev_query_time', 'N/A')
-            res_rtt_avg = stats.get('res_rtt_avg', 'N/A')
-            res_rtt_std_dev = stats.get('res_rtt_std_dev', 'N/A')
-            avg_cpu = stats.get('avg_cpu_usage', 'N/A')
-            top5_avg_cpu = stats.get('top5_avg_cpu_usage', 'N/A')
-            avg_mem = stats.get('avg_mem_usage', 'N/A')
-            top5_avg_mem = stats.get('top5_avg_mem_usage', 'N/A')
-            net_rx, net_tx = stats.get('net_rx_tx', 'N/A/N/A').split('/') if 'net_rx_tx' in stats else ('N/A', 'N/A')
-            results.append({
-                'directory': directory,
-                'count': json_data.get('count', 'N/A'),
-                'nodnssec': json_data.get('nodnssec', 'N/A'),
-                'domain': json_data.get('domain', 'N/A'),
-                'algorithm': json_data.get('algorithm', 'N/A'),
-                'client': json_data.get('client', 'N/A'),
-                'label': json_data.get('label', 'N/A'),
-                'client_rtt_avg': client_rtt_avg,
-                'client_rtt_std_dev': client_rtt_std_dev,
-                'res_rtt_avg': res_rtt_avg,
-                'res_rtt_std_dev': res_rtt_std_dev,
-                'avg_cpu_usage': avg_cpu,
-                'top5_avg_cpu_usage': top5_avg_cpu,
-                'avg_mem_usage': avg_mem,
-                'top5_avg_mem_usage': top5_avg_mem,
-                'net_rx': net_rx,
-                'net_tx': net_tx
-            })
+
+def classify(row):
+    if (row.get("error.timeout") or "").strip():
+        return "timeout"
+    if to_float(row.get("result.rt")) is None:
+        return "error"
+    if is_true(row.get("tc")):
+        return "truncated"
+    return "noerror" if row.get("rcode") == "NOERROR" else "other_rcode"
+
+
+def ripe_client_stats(rows):
+    outcomes = defaultdict(int)
+    rtts, sizes = [], []
+    for row in rows:
+        outcome = classify(row)
+        outcomes[outcome] += 1
+        if outcome == "noerror":
+            rtts.append(to_float(row.get("result.rt")))
+            size = to_float(row.get("result.size"))
+            if size is not None:
+                sizes.append(size)
+    out = {k: outcomes[k] for k in ("noerror", "truncated", "other_rcode")}
+    out.update(results=len(rows), timeouts=outcomes["timeout"], errors=outcomes["error"],
+               probes=len({r.get("prb_id") for r in rows}),
+               success_rate=r2(outcomes["noerror"] / len(rows) * 100) if rows else NA)
+    stats = describe(rtts)
+    if stats:
+        out.update(client_rtt_avg=r2(stats["mean"]), client_rtt_std_dev=r2(stats["std"]),
+                   client_rtt_median=r2(stats["median"]), client_rtt_p95=r2(stats["p95"]),
+                   client_rtt_min=r2(stats["min"]), client_rtt_max=r2(stats["max"]))
+    if sizes:
+        out["response_size_avg"] = r2(statistics.mean(sizes))
+    return out
+
+
+def analyse_ripe(directory, mode, tz):
+    measurements = load_ripe_measurements(directory)
+    if not measurements:
+        error(f"No RIPE measurements found in {directory}.")
+        return []
+    rows_by_msm, files_by_msm = load_ripe_results(directory)
+
+    res = load_node(directory, RES_DIR_NAMES, mode, "resolver")
+    ns = load_node(directory, NS_DIR_NAMES, mode, "nameserver")
+    if res is None and mode != "none":
+        warn(f"resolver subdirectory ({' or '.join(RES_DIR_NAMES)}) not found in {directory}")
+
+    # put the monitor logs (local wall-clock time) on the UTC time axis
+    anchors = [m["creation_time"] for m in measurements if m.get("creation_time")]
+    if not anchors:
+        anchors = [to_float(r.get("timestamp")) for rows in rows_by_msm.values() for r in rows]
+        anchors = [a for a in anchors if a is not None]
+    for node in (res, ns):
+        if node is not None and node["monitor"] is not None:
+            if anchors:
+                align_monitor(node["monitor"], min(anchors), tz, node["label"])
+            else:
+                warn(f"cannot align the {node['label']} monitor log without measurement times")
+
+    out = []
+    for m in measurements:
+        rows = rows_by_msm.get(str(m["id"]), [])
+        if not rows:
+            warn(f"no results for measurement {m['id']} in {directory} "
+                 f"(expected a data file per measurement)")
+        elif not any(not f.startswith(f"{m.get('label')}-20") for f in files_by_msm[str(m['id'])]):
+            warn(f"measurement {m['id']} only found in the combined results CSV")
+        first = rows[0] if rows else {}
+        algorithm = m.get("algorithm") or first.get("algorithm") or NA
+        location = m.get("location") or first.get("strategy") or NA
+        protocol = m.get("protocol") or first.get("proto") or NA
+        zone = m.get("zone") or query_zone(first.get("qname"))
+        do_bit = m.get("do_bit")
+
+        # time window of the measurement: first to last result (plus the
+        # Atlas query timeout), else the scheduled start/stop times
+        stamps = [to_float(r.get("timestamp")) for r in rows]
+        stamps = [s for s in stamps if s is not None]
+        if stamps:
+            window = (min(stamps), max(stamps) + m.get("timeout", 5.0))
+        elif m.get("start_time") and m.get("stop_time"):
+            window = (m["start_time"], m["stop_time"])
         else:
+            window = None
+
+        row = {
+            'directory': os.path.basename(os.path.normpath(directory)),
+            'collection': 'ripe',
+            'monitor': mode,
+            'measurement_id': m["id"],
+            'count': len(rows),
+            'nodnssec': NA if do_bit is None else str(not do_bit).lower(),
+            'domain': zone or NA,
+            'algorithm': algorithm,
+            'location': location,
+            'client': "DoT" if m.get("tls") and protocol == "TCP" else protocol,
+            'label': m.get("label") or first.get("label") or NA,
+            'probes': m.get("probes") or NA,
+            'window_start': fmt_epoch(window[0]) if window else NA,
+            'window_end': fmt_epoch(window[1]) if window else NA,
+        }
+        row.update(ripe_client_stats(rows))
+        if window is not None:
+            row.update(server_stats(res, ns, window=window, domain=zone or None))
+        out.append(row)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+
+def tex(value):
+    return str(value).replace('_', '\\_').replace('%', '\\%')
+
+
+def fmt(value):
+    return f"{value:.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else NA
+
+
+def fmt_pair(avg, std):
+    return f"{avg:.2f} ({std:.2f})" if isinstance(avg, (int, float)) and isinstance(std, (int, float)) \
+        else fmt(avg)
+
+
+def fmt_net(result):
+    return f"{result['net_rx']}/{result['net_tx']}" if result['net_rx'] != NA else NA
+
+
+def tex_table(columns, results, cells):
+    spec = "|" + "l|" * len(columns)
+    lines = [f"\\begin{{tabular}}{{{spec}}}", "\\hline", " & ".join(columns) + " \\\\", "\\hline"]
+    for result in results:
+        lines.append(" & ".join(tex(c) for c in cells(result)) + " \\\\")
+    lines += ["\\hline", "\\end{tabular}"]
+    return "\n".join(lines) + "\n"
+
+
+def write_tex(results, path):
+    ids = lambda r: [r['algorithm'], r['client'], r['label']]  # noqa: E731
+    mem_unit = "MB" if all(r.get('mem_unit') == "MB" for r in results) else "\\%"
+    parts = [
+        "\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "\\textbf{Client RTT Avg (ms)}", "\\textbf{Res RTT Avg (ms)}",
+             "\\textbf{CPU Avg (\\%)}", "\\textbf{CPU Top5 Avg (\\%)}", f"\\textbf{{Mem Avg ({mem_unit})}}",
+             f"\\textbf{{Mem Top5 Avg ({mem_unit})}}", "Network (rx/tx kBps)"],
+            results, lambda r: ids(r) + [
+                fmt_pair(r['client_rtt_avg'], r['client_rtt_std_dev']),
+                fmt_pair(r['res_rtt_avg'], r['res_rtt_std_dev']),
+                fmt(r['avg_cpu_usage']), fmt(r['top5_avg_cpu_usage']),
+                fmt(r['avg_mem_usage']), fmt(r['top5_avg_mem_usage']), fmt_net(r)]),
+        "\n\\newpage\n\n\\section*{CPU Usage}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "\\textbf{CPU Avg (\\%)}", "\\textbf{CPU Top5 Avg (\\%)}"],
+            results, lambda r: ids(r) + [fmt(r['avg_cpu_usage']), fmt(r['top5_avg_cpu_usage'])]),
+        "\n\\section*{Memory Usage}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", f"\\textbf{{Mem Avg ({mem_unit})}}",
+             f"\\textbf{{Mem Top5 Avg ({mem_unit})}}"],
+            results, lambda r: ids(r) + [fmt(r['avg_mem_usage']), fmt(r['top5_avg_mem_usage'])]),
+        "\n\\section*{Network Usage}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "Network (rx/tx kBps)"],
+            results, lambda r: ids(r) + [fmt_net(r)]),
+        "\n\\section*{RTT}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "\\textbf{Client RTT Avg (ms)}", "\\textbf{Res RTT Avg (ms)}"],
+            results, lambda r: ids(r) + [fmt_pair(r['client_rtt_avg'], r['client_rtt_std_dev']),
+                                         fmt_pair(r['res_rtt_avg'], r['res_rtt_std_dev'])]),
+        "\n\\section*{Query Outcomes}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "Results", "NOERROR", "Truncated", "Timeout",
+             "\\textbf{Success (\\%)}", "Client RTT Median / P95 (ms)"],
+            results, lambda r: ids(r) + [r['results'], r['noerror'], r['truncated'], r['timeouts'],
+                                         fmt(r['success_rate']),
+                                         f"{fmt(r['client_rtt_median'])} / {fmt(r['client_rtt_p95'])}"]),
+    ]
+    with open(path, 'w') as texfile:
+        texfile.write("".join(parts))
+
+
+def write_txt(results, path):
+    """Plain-text table with the main numbers."""
+    mem_unit = "MB" if all(r.get('mem_unit') == "MB" for r in results) else "%"
+    columns = [
+        ("Directory", lambda r: r['directory']),
+        ("Algorithm", lambda r: r['algorithm']),
+        ("Client", lambda r: r['client']),
+        ("Mode", lambda r: r['label']),
+        ("Results", lambda r: str(r['results'])),
+        ("Success %", lambda r: fmt(r['success_rate'])),
+        ("Client RTT ms avg (std)", lambda r: fmt_pair(r['client_rtt_avg'], r['client_rtt_std_dev'])),
+        ("Client RTT ms med/p95", lambda r: f"{fmt(r['client_rtt_median'])}/{fmt(r['client_rtt_p95'])}"),
+        ("Res RTT ms avg (std)", lambda r: fmt_pair(r['res_rtt_avg'], r['res_rtt_std_dev'])),
+        ("CPU % avg/top5", lambda r: f"{fmt(r['avg_cpu_usage'])}/{fmt(r['top5_avg_cpu_usage'])}"),
+        (f"Mem {mem_unit} avg/top5", lambda r: f"{fmt(r['avg_mem_usage'])}/{fmt(r['top5_avg_mem_usage'])}"),
+        ("Net kBps rx/tx", fmt_net),
+    ]
+    table = [[name for name, _ in columns]] + [[cell(r) for _, cell in columns] for r in results]
+    widths = [max(len(row[i]) for row in table) for i in range(len(columns))]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip() for row in table]
+    lines.insert(1, "  ".join("-" * w for w in widths))
+    text = "\n".join(lines) + "\n"
+    with open(path, 'w') as f:
+        f.write(text)
+    return text
+
+
+def write_outputs(results, csv_output):
+    for result in results:
+        for field in FIELDS:
+            result.setdefault(field, NA)
+        if 'UDP-DoQ' in str(result['label']):
+            result['client'] = 'UDP-DoQ'
+            result['label'] = result['label'].replace('UDP-DoQ', '').replace('--', '-').strip('-')
+    if os.path.dirname(csv_output):
+        os.makedirs(os.path.dirname(csv_output), exist_ok=True)
+    with open(csv_output, 'w', newline='') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=FIELDS, extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(results)
+    base = os.path.splitext(csv_output)[0]
+    write_tex(results, base + '.tex')
+    text = write_txt(results, base + '.txt')
+    print("\n" + text)
+    print(f"Results written to {csv_output}, {base}.tex and {base}.txt")
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+def resolve_monitor(directory, requested):
+    """Monitor mode for a directory: detected from the resolver and nameserver
+    directories, or the requested one (with a warning if the files differ)."""
+    found = set()
+    for names in (RES_DIR_NAMES, NS_DIR_NAMES):
+        node_dir = find_subdir(directory, names)
+        if node_dir is not None:
+            found.add(detect_monitor(node_dir))
+    found.discard("none")
+    if requested != "auto":
+        if requested != "none" and found and found != {requested}:
+            what = "both proc.log and sar" if "ambiguous" in found else "/".join(sorted(found))
+            warn(f"--monitor {requested}, but {directory} contains {what} monitoring data")
+        return requested
+    if not found:
+        return "none"
+    if len(found) > 1 or "ambiguous" in found:
+        return "ambiguous"
+    return found.pop()
+
+
+def analyse_directories(keyword, base_dir=".", csv_output="results.csv",
+                        collection="auto", monitor="auto", tz="auto"):
+    """Find directories starting with the keyword and analyse them."""
+    directories = sorted(d for d in os.listdir(base_dir)
+                         if os.path.isdir(os.path.join(base_dir, d)) and d.startswith(keyword))
+    if not directories:
+        error(f"No directories found starting with '{keyword}' in {base_dir}.")
+        return []
+
+    # detect how every directory was collected and monitored
+    plan = []
+    for d in directories:
+        path = os.path.join(base_dir, d)
+        found = detect_collection(path)
+        if collection != "auto" and found != collection:
+            warn(f"skipping {d}: looks like '{found}' data, not '{collection}'")
+            continue
+        if found == "unknown":
+            warn(f"skipping {d}: neither RIPE (measurements-*.csv) nor experiment.sh data")
+            continue
+        mode = resolve_monitor(path, monitor)
+        if mode == "ambiguous":
+            error(f"{d} contains both proc.log and sar logs (or different monitors for the "
+                  f"resolver and nameserver); choose one with --monitor process|system")
+            sys.exit(1)
+        plan.append((d, found, mode))
+
+    for what, idx in (("collection methods", 1), ("monitors", 2)):
+        kinds = defaultdict(list)
+        for entry in plan:
+            if entry[idx] != "none":
+                kinds[entry[idx]].append(entry[0])
+        if len(kinds) > 1:
+            error(f"directories use different {what}: " + "; ".join(
+                f"{k}: {', '.join(v)}" for k, v in sorted(kinds.items())))
+            print(f"Use a more specific keyword or --{'collection' if idx == 1 else 'monitor'}.")
+            sys.exit(1)
+
+    results = []
+    for d, found, mode in plan:
+        path = os.path.join(base_dir, d)
+        print(f"\nAnalysing directory: {d} (collection: {found}, monitor: {mode})")
+        rows = analyse_ripe(path, mode, tz) if found == "ripe" else analyse_aws(path, mode)
+        if not rows:
             print("No statistics could be calculated for this directory.")
+        for row in rows:
+            name = f"measurement {row['measurement_id']} ({row['algorithm']})" \
+                if found == "ripe" else row['algorithm']
+            print(f"  {name}: client RTT {fmt_pair(row.get('client_rtt_avg'), row.get('client_rtt_std_dev'))} ms, "
+                  f"res RTT {fmt_pair(row.get('res_rtt_avg'), row.get('res_rtt_std_dev'))} ms, "
+                  f"CPU {fmt(row.get('avg_cpu_usage'))}%, success {fmt(row.get('success_rate'))}%")
+        results.extend(rows)
 
-    # Write results to CSV file
     if results:
-        for result in results:
-            if 'UDP-DoQ' in result['label']:
-                result['client'] = 'UDP-DoQ'
-                result['label'] = result['label'].replace('UDP-DoQ', '').replace('--', '-').strip('-')
-        with open(csv_output, 'w', newline='') as csvfile:
-            fieldnames = [
-                'directory', 'count', 'nodnssec', 'domain', 'algorithm', 'client', 'label',
-                         'client_rtt_avg', 'client_rtt_std_dev', 'res_rtt_avg', 'res_rtt_std_dev',
-                'avg_cpu_usage', 'top5_avg_cpu_usage', 'avg_mem_usage', 'top5_avg_mem_usage',
-                'net_rx', 'net_tx'
-            ]
-            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-            writer.writeheader()
-            for result in results:
-                writer.writerow(result)
+        write_outputs(results, csv_output)
+    else:
+        print("No results.")
+    return results
 
-        # Convert CSV to LaTeX table
-        if results:
-            # Big table with all results
-            latex_content = r"""
-\begin{tabular}{|l|l|l|l|l|l|l|l|l|l|}
-\hline
-Algorithm & Client & Mode & \textbf{Client RTT Avg (ms)} & \textbf{Res RTT Avg (ms)} & \textbf{CPU Avg (\%)} & \textbf{CPU Top5 Avg (\%)} & \textbf{Mem Avg (\%)} & \textbf{Mem Top5 Avg (\%)} & Network (rx/tx kBps) \\
-\hline
-"""
-            for result in results:
-                client_rtt = f"{result['client_rtt_avg']:.2f} ({result['client_rtt_std_dev']:.2f})" if result['client_rtt_avg'] != 'N/A' else 'N/A'
-                res_rtt = f"{result['res_rtt_avg']:.2f} ({result['res_rtt_std_dev']:.2f})" if result['res_rtt_avg'] != 'N/A' else 'N/A'
-                net_rx_tx = f"{result['net_rx']}/{result['net_tx']}" if result['net_rx'] != 'N/A' else 'N/A'
-                avg_cpu = f"{result['avg_cpu_usage']:.2f}" if result['avg_cpu_usage'] != 'N/A' else 'N/A'
-                top5_avg_cpu = f"{result['top5_avg_cpu_usage']:.2f}" if result['top5_avg_cpu_usage'] != 'N/A' else 'N/A'
-                avg_mem = f"{result['avg_mem_usage']:.2f}" if result['avg_mem_usage'] != 'N/A' else 'N/A'
-                top5_avg_mem = f"{result['top5_avg_mem_usage']:.2f}" if result['top5_avg_mem_usage'] != 'N/A' else 'N/A'
 
-                latex_content += f"{result['algorithm'].replace('_', '\\_')} & {result['client'].replace('_', '\\_')} & {result['label'].replace('_', '\\_')} & {client_rtt} & {res_rtt} & {avg_cpu} & {top5_avg_cpu} & {avg_mem} & {top5_avg_mem} & {net_rx_tx} \\\n"
-
-            latex_content += r"""\hline
-\end{tabular}
-
-\newpage
-
-\section*{CPU Usage}
-\begin{tabular}{|l|l|l|l|l|}
-\hline
-Algorithm & Client & Mode & \textbf{CPU Avg (\%)} & \textbf{CPU Top5 Avg (\%)} \\
-\hline
-"""
-            for result in results:
-                avg_cpu = f"{result['avg_cpu_usage']:.2f}" if result['avg_cpu_usage'] != 'N/A' else 'N/A'
-                top5_avg_cpu = f"{result['top5_avg_cpu_usage']:.2f}" if result['top5_avg_cpu_usage'] != 'N/A' else 'N/A'
-                latex_content += f"{result['algorithm'].replace('_', '\\_')} & {result['client'].replace('_', '\\_')} & {result['label'].replace('_', '\\_')} & {avg_cpu} & {top5_avg_cpu} \\\n"
-            latex_content += r"""\hline
-\end{tabular}
-
-\section*{Memory Usage}
-\begin{tabular}{|l|l|l|l|l|}
-\hline
-Algorithm & Client & Mode & \textbf{Mem Avg (\%)} & \textbf{Mem Top5 Avg (\%)} \\
-\hline
-"""
-            for result in results:
-                avg_mem = f"{result['avg_mem_usage']:.2f}" if result['avg_mem_usage'] != 'N/A' else 'N/A'
-                top5_avg_mem = f"{result['top5_avg_mem_usage']:.2f}" if result['top5_avg_mem_usage'] != 'N/A' else 'N/A'
-                latex_content += f"{result['algorithm'].replace('_', '\\_')} & {result['client'].replace('_', '\\_')} & {result['label'].replace('_', '\\_')} & {avg_mem} & {top5_avg_mem} \\\n"
-            latex_content += r"""\hline
-\end{tabular}
-
-\section*{Network Usage}
-\begin{tabular}{|l|l|l|l|}
-\hline
-Algorithm & Client & Mode & Network (rx/tx kBps) \\
-\hline
-"""
-            for result in results:
-                net_rx_tx = f"{result['net_rx']}/{result['net_tx']}" if result['net_rx'] != 'N/A' else 'N/A'
-                latex_content += f"{result['algorithm'].replace('_', '\\_')} & {result['client'].replace('_', '\\_')} & {result['label'].replace('_', '\\_')} & {net_rx_tx} \\\n"
-            latex_content += r"""\hline
-\end{tabular}
-
-\section*{RTT}
-\begin{tabular}{|l|l|l|l|l|}
-\hline
-Algorithm & Client & Mode & \textbf{Client RTT Avg (ms)} & \textbf{Res RTT Avg (ms)} \\
-\hline
-"""
-            for result in results:
-                client_rtt = f"{result['client_rtt_avg']:.2f} ({result['client_rtt_std_dev']:.2f})" if result['client_rtt_avg'] != 'N/A' else 'N/A'
-                res_rtt = f"{result['res_rtt_avg']:.2f} ({result['res_rtt_std_dev']:.2f})" if result['res_rtt_avg'] != 'N/A' else 'N/A'
-                latex_content += f"{result['algorithm'].replace('_', '\\_')} & {result['client'].replace('_', '\\_')} & {result['label'].replace('_', '\\_')} & {client_rtt} & {res_rtt} \\\n"
-            latex_content += r"""\hline
-\end{tabular}
-"""
-            tex_output = os.path.splitext(csv_output)[0] + '.tex'
-            with open(tex_output, 'w') as texfile:
-                texfile.write(latex_content)
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="Analyse experiment directories and write results.csv/results.tex")
+def main():
+    parser = argparse.ArgumentParser(
+        description="Analyse experiment directories and write results.csv/.tex/.txt",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     parser.add_argument("keyword", help="Analyse directories starting with this keyword")
     parser.add_argument("--dir", default=".", help="Base directory containing the experiment folders (default: cwd)")
-    parser.add_argument("--csv", default="results.csv", help="Output CSV path (default: results.csv)")
+    parser.add_argument("--csv", default="results.csv", help="Output CSV path; .tex/.txt are written next to it (default: results.csv)")
+    parser.add_argument("--collection", type=str.lower, choices=("auto",) + COLLECTIONS, default="auto",
+                        help="How the data was collected: aws (experiment.sh) or ripe (experiment-ripe.py) (default: auto)")
+    parser.add_argument("--monitor", type=str.lower, choices=("auto",) + MONITORS, default="auto",
+                        help="Monitoring used: process (monitor-process.sh), system (monitor-v2.sh) or none (default: auto)")
+    parser.add_argument("--tz", default="auto",
+                        help="UTC offset of the monitor logs for RIPE runs, e.g. +11:00 or Australia/Sydney (default: auto)")
     args = parser.parse_args()
-    analyse_directories(args.keyword, base_dir=args.dir, csv_output=args.csv)
+    analyse_directories(args.keyword, base_dir=args.dir, csv_output=args.csv,
+                        collection=args.collection, monitor=args.monitor, tz=args.tz)
 
+
+if __name__ == "__main__":
+    main()
