@@ -9,7 +9,8 @@
     resolver {
         hints "named.root"
         anchor "trust-anchors.xml"
-        clientType "udp"
+        clientType "doq" "udp" "tcp"
+        #doq_only "15.135.100.63"
     }
 }
 
@@ -41,6 +42,7 @@ quic://.:853 {
         hints "named.root"
         anchor "trust-anchors.xml"
         clients "udp" "tcp" "doq"
+        doq_only "15.135.100.63"
         notlsverify
     }
 }
@@ -58,6 +60,7 @@ quic://.:1853 {
         hints "named.root"
         anchor "trust-anchors.xml"
         clients "udp" "tcp" "doq"
+        doq_only "15.135.100.63"
         notlsverify
     }
 }
@@ -72,6 +75,7 @@ tls://.:853 {
         hints "named.root"
         anchor "trust-anchors.xml"
         clients "udp" "tcp" "dot"
+        dot_only "15.135.100.63"
         notlsverify
     }
 }
@@ -86,6 +90,7 @@ tls://.:1853 {
         hints "named.root"
         anchor "trust-anchors.xml"
         clients "udp" "tcp" "dot"
+        dot_only "15.135.100.63"
         notlsverify
     }
 }
