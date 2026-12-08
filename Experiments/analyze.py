@@ -36,6 +36,26 @@ samples are cut to the time window of each measurement (first to last Atlas
 result). The monitor logs only contain the local wall-clock time of the
 server; its UTC offset is detected by comparing the first monitor sample with
 the creation time of the first measurement, or can be given with --tz.
+
+CPU time (RIPE runs):
+  cpu_seconds       CPU time used in the window: the sum over the samples of
+                    CPU% / 100 x the time the sample covers (the difference to
+                    the previous timestamp) x cores per 100% (1 for proc.log,
+                    the number of CPUs from the sar header for sar -u)
+  cpu_ms_per_query  cpu_seconds / Atlas results (queries sent) in the window, in ms
+  baseline_cpu_usage
+                    average CPU% of the samples outside every measurement of
+                    the run (10 s margin), i.e. the idle load
+  cpu_ms_per_query_excl_baseline
+                    the same with the baseline CPU time of the window subtracted
+  ns_*              the same for the nameserver (still per client query)
+  With sar (system mode) the CPU is the whole machine, not only coredns.
+
+Next to the per-measurement CSV, [csv]_per_algorithm.csv (+ .tex/.txt) holds
+one row per algorithm/location of a RIPE run: the results of all its
+measurements pooled, and the monitor samples of the union of their windows
+(one-off mode creates one measurement per iteration; recurring mode one per
+algorithm, so there both files have the same numbers).
 """
 
 import argparse
@@ -74,6 +94,10 @@ EXTRA_FIELDS = [
     'ns_avg_cpu_usage', 'ns_top5_avg_cpu_usage', 'ns_avg_mem_usage', 'ns_net_rx', 'ns_net_tx',
     'pcap_packets', 'pcap_kbytes',
     'window_start', 'window_end',
+    'measurements', 'window_seconds', 'cpu_seconds', 'cpu_ms_per_query',
+    'baseline_cpu_usage', 'baseline_samples', 'cpu_ms_per_query_excl_baseline', 'cpu_gaps',
+    'ns_cpu_seconds', 'ns_cpu_ms_per_query', 'ns_baseline_cpu_usage',
+    'ns_cpu_ms_per_query_excl_baseline',
 ]
 FIELDS = BASE_FIELDS + EXTRA_FIELDS
 NA = 'N/A'
@@ -268,9 +292,38 @@ def detect_monitor(node_dir):
     return "process" if has_proc else "system" if has_sar else "none"
 
 
-def _new_monitor(source, mem_unit):
+def _new_monitor(source, mem_unit, cpu_scale):
+    """cpu_scale: number of cores that 100% CPU stands for (1 for proc.log,
+    whose CPU% is relative to one core; the number of CPUs for sar -u, whose
+    %idle is averaged over all CPUs), or None if unknown."""
     return {"series": {"cpu": [], "mem": [], "rx": [], "tx": []},
-            "averages": {}, "source": source, "mem_unit": mem_unit}
+            "averages": {}, "source": source, "mem_unit": mem_unit, "cpu_scale": cpu_scale}
+
+
+def sample_durations(times):
+    """Seconds covered by each sample.
+
+    Every sample of monitor-process.sh and sar is the average over the time
+    since the previous sample and is stamped at the end of that period, so a
+    sample covers (previous timestamp, timestamp]. The timestamps only have a
+    resolution of one second and the sampling loop of monitor-process.sh takes
+    a bit longer than its interval, so consecutive differences are e.g. 1, 1,
+    2, 1 s; summed they telescope to the real elapsed time, which is why the
+    differences are used rather than the nominal interval. A difference of more
+    than 2 steps + 1 s means samples are missing (a restart of coredns or of the
+    monitor): such a sample is counted as one step and flagged. Returns
+    (durations, step, gap flags)."""
+    diffs = [b - a for a, b in zip(times, times[1:]) if b > a]
+    if not diffs:
+        return [None] * len(times), None, [False] * len(times)
+    step = statistics.median(diffs)
+    durations, gaps = [step], [False]
+    for a, b in zip(times, times[1:]):
+        d = b - a
+        gap = d <= 0 or d > 2 * step + 1
+        durations.append(step if gap else d)
+        gaps.append(gap)
+    return durations, step, gaps
 
 
 def _finish_monitor(monitor):
@@ -278,6 +331,16 @@ def _finish_monitor(monitor):
     if not times:
         return None
     monitor["first"], monitor["last"] = min(times), max(times)
+    monitor["durations"] = {}
+    for metric, series in monitor["series"].items():
+        durations, step, gaps = sample_durations([t for t, _ in series])
+        monitor["durations"][metric] = durations
+        if metric == "cpu":
+            monitor["step"], monitor["gaps"] = step, gaps
+            if any(gaps):
+                warn(f"{sum(gaps)} gap(s) in the {monitor['source']} CPU samples (missing "
+                     f"samples, e.g. coredns or the monitor restarted); each is counted as "
+                     f"one {step:g}s sample")
     return monitor
 
 
@@ -289,7 +352,7 @@ def load_proc_log(node_dir):
     path = one_data_file(node_dir, "proc.log", "proc.log")
     if path is None:
         return None
-    monitor = _new_monitor("proc.log (per-process)", "MB")
+    monitor = _new_monitor("proc.log (per-process)", "MB", 1)
     clock = Clock()
     with open(path, 'r') as file:
         for line in file:
@@ -314,6 +377,9 @@ def load_proc_log(node_dir):
     return _finish_monitor(monitor)
 
 
+SAR_NCPU_RE = re.compile(r"\((\d+) CPU\)")
+
+
 def parse_sar(path, wanted, monitor):
     """Parse a sar text report into monitor["series"] / monitor["averages"].
 
@@ -326,6 +392,10 @@ def parse_sar(path, wanted, monitor):
         for line in file:
             parts = line.split()
             if not parts:
+                continue
+            ncpu = SAR_NCPU_RE.search(line)
+            if ncpu and parts[0] == "Linux":
+                monitor["ncpu"] = int(ncpu.group(1))
                 continue
             is_avg = parts[0] == "Average:"
             if is_avg:
@@ -359,7 +429,7 @@ def load_sar_logs(node_dir):
 
     CPU% = 100 - %idle (sar's %user is ~0 for a mostly idle resolver),
     memory = %memused, network = rxkB/s and txkB/s."""
-    monitor = _new_monitor("sar (system-wide)", "%")
+    monitor = _new_monitor("sar (system-wide)", "%", None)
     specs = [
         ("cpu*.log", "CPU", {"cpu": ("%idle", lambda v: 100.0 - v)}),
         ("mem*.log", "memory", {"mem": ("%memused", lambda v: v)}),
@@ -375,6 +445,12 @@ def load_sar_logs(node_dir):
             error(f"reading {what} log file {path}: {e}")
         if not any(monitor["series"][m] for m in wanted):
             error(f"No {what} values found in {path}.")
+        if what == "CPU":
+            # sar -u: 100 - %idle is relative to all CPUs together
+            monitor["cpu_scale"] = monitor.pop("ncpu", None)
+            if monitor["cpu_scale"] is None:
+                warn(f"number of CPUs not found in the header of {path}; CPU seconds "
+                     f"and CPU time per query cannot be calculated")
     return _finish_monitor(monitor)
 
 
@@ -389,23 +465,46 @@ def load_monitor(node_dir, mode, label):
     return monitor
 
 
-def summarize_monitor(monitor, window=None):
+def local_windows(monitor, windows):
+    """UTC (start, end) windows on the monitor's time axis, or None if the
+    monitor is not aligned."""
+    to_local = monitor.get("to_local")
+    if to_local is None:
+        return None
+    return [(to_local(a), to_local(b)) for a, b in windows]
+
+
+def in_windows(t, windows):
+    return any(a <= t <= b for a, b in windows)
+
+
+def summarize_monitor(monitor, window=None, windows=None, exclude=False):
     """avg/top5/max per metric, optionally only for samples inside `window`
-    (start, end) in UTC epoch seconds. Without a window, sar's own Average
-    line is used for the average (as before)."""
+    (start, end) or inside any of `windows` (a list), in UTC epoch seconds; a
+    sample inside several windows is counted once. With exclude=True only the
+    samples outside all windows are used. Without windows, sar's own Average
+    line is used for the average (as before).
+
+    For CPU also the CPU time used ("cpu_seconds" = sum of CPU% / 100 x the
+    duration of the sample x cpu_scale) and the time covered by the samples."""
     if monitor is None:
         return {}
-    local = None
     if window is not None:
-        to_local = monitor.get("to_local")
-        if to_local is None:
+        windows = [window]
+    local = None
+    if windows is not None:
+        local = local_windows(monitor, windows)
+        if local is None:
             return {}
-        local = (to_local(window[0]), to_local(window[1]))
     out = {}
     for metric, series in monitor["series"].items():
-        values = [v for t, v in series if local is None or local[0] <= t <= local[1]]
-        if not values:
+        durations = monitor.get("durations", {}).get(metric) or [None] * len(series)
+        gaps = monitor["gaps"] if metric == "cpu" else [False] * len(series)
+        picked = [(v, d, g) for (t, v), d, g in zip(series, durations, gaps)
+                  if local is None or in_windows(t, local) != exclude]
+        if not picked:
             continue
+        values = [v for v, _, _ in picked]
         avg = monitor["averages"][metric] if local is None and metric in monitor["averages"] \
             else statistics.mean(values)
         top = sorted(values, reverse=True)
@@ -415,6 +514,12 @@ def summarize_monitor(monitor, window=None):
             "max": top[0],
             "samples": len(values),
         }
+        if metric == "cpu" and all(d is not None for _, d, _ in picked):
+            out[metric]["covered"] = sum(d for _, d, _ in picked)
+            out[metric]["gaps"] = sum(1 for _, _, g in picked if g)
+            scale = monitor.get("cpu_scale")
+            if scale:
+                out[metric]["cpu_seconds"] = sum(v / 100.0 * d for v, d, _ in picked) * scale
     return out
 
 
@@ -491,10 +596,12 @@ def load_pcap(node_dir):
     return packets
 
 
-def pcap_stats(packets, window=None):
+def pcap_stats(packets, window=None, windows=None):
     if packets is None:
         return None
-    sel = [n for t, n in packets if window is None or window[0] <= t <= window[1]]
+    if window is not None:
+        windows = [window]
+    sel = [n for t, n in packets if windows is None or in_windows(t, windows)]
     return {"packets": len(sel), "kbytes": sum(sel) / 1024.0}
 
 
@@ -515,8 +622,38 @@ def load_node(directory, names, mode, label):
     }
 
 
-def server_stats(res, ns, window=None, domain=None):
-    """Monitoring, coredns and pcap statistics as output columns."""
+def cpu_cost(monitor, windows, queries, baseline_windows, prefix=""):
+    """CPU time used in `windows` and per query, plus the baseline CPU usage
+    (samples outside `baseline_windows`, i.e. outside every measurement of the
+    run) and the CPU time per query with that baseline subtracted."""
+    row = {}
+    if monitor is None or not windows:
+        return row
+    mon = summarize_monitor(monitor, windows=windows).get("cpu")
+    if not mon:
+        return row
+    row[prefix + "cpu_gaps"] = mon.get("gaps", NA)
+    cpu_s = mon.get("cpu_seconds")
+    if cpu_s is None:
+        return row
+    row[prefix + "cpu_seconds"] = round(cpu_s, 3)
+    if queries:
+        row[prefix + "cpu_ms_per_query"] = round(cpu_s * 1000.0 / queries, 4)
+    base = summarize_monitor(monitor, windows=baseline_windows, exclude=True).get("cpu")
+    if base:
+        row[prefix + "baseline_cpu_usage"] = round(base["avg"], 3)
+        row[prefix + "baseline_samples"] = base["samples"]
+        if queries:
+            idle_s = base["avg"] / 100.0 * mon["covered"] * monitor["cpu_scale"]
+            row[prefix + "cpu_ms_per_query_excl_baseline"] = round((cpu_s - idle_s) * 1000.0 / queries, 4)
+    return row
+
+
+def server_stats(res, ns, window=None, domain=None, windows=None):
+    """Monitoring, coredns and pcap statistics as output columns.
+    `windows` (a list of (start, end)) can be given instead of one `window`."""
+    if window is not None:
+        windows = [window]
     row = {}
     if res is not None:
         rtt = coredns_stats(res["coredns"], domain)
@@ -524,10 +661,10 @@ def server_stats(res, ns, window=None, domain=None):
             row.update(res_rtt_avg=r2(rtt["mean"]), res_rtt_std_dev=r2(rtt["std"]),
                        res_rtt_median=r2(rtt["median"]), res_rtt_p95=r2(rtt["p95"]),
                        res_queries=rtt["count"])
-        mon = summarize_monitor(res["monitor"], window)
-        if res["monitor"] is not None and window is not None and not mon:
-            warn(f"no resolver monitoring samples between {fmt_epoch(window[0])} "
-                 f"and {fmt_epoch(window[1])}")
+        mon = summarize_monitor(res["monitor"], windows=windows)
+        if res["monitor"] is not None and windows is not None and not mon:
+            warn(f"no resolver monitoring samples between {fmt_epoch(windows[0][0])} "
+                 f"and {fmt_epoch(windows[-1][1])}")
         if "cpu" in mon:
             row.update(avg_cpu_usage=r2(mon["cpu"]["avg"]), top5_avg_cpu_usage=r2(mon["cpu"]["top5"]),
                        max_cpu_usage=r2(mon["cpu"]["max"]), monitor_samples=mon["cpu"]["samples"])
@@ -538,7 +675,7 @@ def server_stats(res, ns, window=None, domain=None):
             row["mem_unit"] = res["monitor"]["mem_unit"]
         if "rx" in mon and "tx" in mon:
             row.update(net_rx=r2(mon["rx"]["avg"]), net_tx=r2(mon["tx"]["avg"]))
-        pcap = pcap_stats(res["pcap"], window)
+        pcap = pcap_stats(res["pcap"], windows=windows)
         if pcap is not None:
             row.update(pcap_packets=pcap["packets"], pcap_kbytes=r2(pcap["kbytes"]))
     if ns is not None:
@@ -546,7 +683,7 @@ def server_stats(res, ns, window=None, domain=None):
         if rtt:
             row.update(ns_rtt_avg=r2(rtt["mean"]), ns_rtt_std_dev=r2(rtt["std"]),
                        ns_rtt_median=r2(rtt["median"]), ns_queries=rtt["count"])
-        mon = summarize_monitor(ns["monitor"], window)
+        mon = summarize_monitor(ns["monitor"], windows=windows)
         if "cpu" in mon:
             row.update(ns_avg_cpu_usage=r2(mon["cpu"]["avg"]), ns_top5_avg_cpu_usage=r2(mon["cpu"]["top5"]))
         if "mem" in mon:
@@ -816,7 +953,7 @@ def analyse_ripe(directory, mode, tz):
     measurements = load_ripe_measurements(directory)
     if not measurements:
         error(f"No RIPE measurements found in {directory}.")
-        return []
+        return [], []
     rows_by_msm, files_by_msm = load_ripe_results(directory)
 
     res = load_node(directory, RES_DIR_NAMES, mode, "resolver")
@@ -836,7 +973,7 @@ def analyse_ripe(directory, mode, tz):
             else:
                 warn(f"cannot align the {node['label']} monitor log without measurement times")
 
-    out = []
+    out, info = [], []
     for m in measurements:
         rows = rows_by_msm.get(str(m["id"]), [])
         if not rows:
@@ -881,6 +1018,89 @@ def analyse_ripe(directory, mode, tz):
         row.update(ripe_client_stats(rows))
         if window is not None:
             row.update(server_stats(res, ns, window=window, domain=zone or None))
+            row['window_seconds'] = round(window[1] - window[0], 1)
+        row['measurements'] = 1
+        out.append(row)
+        info.append({"row": row, "rows": rows, "window": window, "zone": zone})
+
+    # CPU time (per query) of every measurement, with the CPU usage outside all
+    # measurements of the run as baseline (a margin of 10 s around each window
+    # keeps samples that partly overlap a measurement out of the baseline)
+    all_windows = [(w[0] - BASELINE_MARGIN, w[1] + BASELINE_MARGIN)
+                   for w in (i["window"] for i in info) if w is not None]
+    for i in info:
+        if i["window"] is not None:
+            add_cpu_cost(i["row"], res, ns, [i["window"]], len(i["rows"]), all_windows)
+
+    return out, aggregate_ripe(info, res, ns, all_windows)
+
+
+BASELINE_MARGIN = 10  # seconds
+
+
+def add_cpu_cost(row, res, ns, windows, queries, all_windows):
+    if res is not None:
+        row.update(cpu_cost(res["monitor"], windows, queries, all_windows))
+    if ns is not None:
+        ns_cost = cpu_cost(ns["monitor"], windows, queries, all_windows, prefix="ns_")
+        row.update({k: v for k, v in ns_cost.items() if k in FIELDS})
+
+
+def merge_windows(windows):
+    """Union of (start, end) intervals as a sorted list of disjoint intervals."""
+    merged = []
+    for a, b in sorted(windows):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def common_zone(zones):
+    """Longest common label suffix: test1.x.au, test2.x.au -> x.au."""
+    split = [z.split('.')[::-1] for z in zones if z]
+    if not split:
+        return ""
+    common = []
+    for labels in zip(*split):
+        if len(set(labels)) != 1:
+            break
+        common.append(labels[0])
+    return '.'.join(common[::-1])
+
+
+def aggregate_ripe(info, res, ns, all_windows):
+    """One row per algorithm/location (and client, DO bit, label): all
+    measurements of that combination taken together. The Atlas results are
+    pooled, and the monitor samples are taken from the union of the
+    measurement windows, so overlapping measurements (one-off mode without
+    --wait) do not count a sample twice."""
+    groups = defaultdict(list)
+    for i in info:
+        r = i["row"]
+        groups[(r['algorithm'], r['location'], r['client'], r['nodnssec'], r['label'])].append(i)
+    out = []
+    for members in groups.values():
+        first = members[0]["row"]
+        rows = [x for i in members for x in i["rows"]]
+        windows = merge_windows([i["window"] for i in members if i["window"] is not None])
+        zone = common_zone([i["zone"] for i in members])
+        row = {k: first[k] for k in ('directory', 'collection', 'monitor', 'nodnssec', 'algorithm',
+                                     'location', 'client', 'label', 'probes')}
+        row.update({
+            'measurement_id': " ".join(str(i["row"]['measurement_id']) for i in members),
+            'measurements': len(members),
+            'count': len(rows),
+            'domain': zone or NA,
+            'window_start': fmt_epoch(windows[0][0]) if windows else NA,
+            'window_end': fmt_epoch(windows[-1][1]) if windows else NA,
+            'window_seconds': round(sum(b - a for a, b in windows), 1) if windows else NA,
+        })
+        row.update(ripe_client_stats(rows))
+        if windows:
+            row.update(server_stats(res, ns, domain=zone or None, windows=windows))
+            add_cpu_cost(row, res, ns, windows, len(rows), all_windows)
         out.append(row)
     return out
 
@@ -895,6 +1115,10 @@ def tex(value):
 
 def fmt(value):
     return f"{value:.2f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else NA
+
+
+def fmt4(value):
+    return f"{value:.4f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else NA
 
 
 def fmt_pair(avg, std):
@@ -949,6 +1173,15 @@ def write_tex(results, path):
                                          fmt(r['success_rate']),
                                          f"{fmt(r['client_rtt_median'])} / {fmt(r['client_rtt_p95'])}"]),
     ]
+    if any(r.get('cpu_ms_per_query', NA) != NA for r in results):
+        parts.append("\n\\section*{CPU Time per Query}\n" + tex_table(
+            ["Algorithm", "Client", "Mode", "Queries", "\\textbf{Res CPU (s)}",
+             "\\textbf{Res CPU (ms/query)}", "Res CPU excl. baseline (ms/query)",
+             "\\textbf{NS CPU (ms/query)}"],
+            results, lambda r: ids(r) + [r['results'], fmt(r.get('cpu_seconds')),
+                                         fmt4(r.get('cpu_ms_per_query')),
+                                         fmt4(r.get('cpu_ms_per_query_excl_baseline')),
+                                         fmt4(r.get('ns_cpu_ms_per_query'))]))
     with open(path, 'w') as texfile:
         texfile.write("".join(parts))
 
@@ -967,6 +1200,9 @@ def write_txt(results, path):
         ("Client RTT ms med/p95", lambda r: f"{fmt(r['client_rtt_median'])}/{fmt(r['client_rtt_p95'])}"),
         ("Res RTT ms avg (std)", lambda r: fmt_pair(r['res_rtt_avg'], r['res_rtt_std_dev'])),
         ("CPU % avg/top5", lambda r: f"{fmt(r['avg_cpu_usage'])}/{fmt(r['top5_avg_cpu_usage'])}"),
+        ("CPU ms/query (excl. baseline)",
+         lambda r: f"{fmt4(r.get('cpu_ms_per_query'))} ({fmt4(r.get('cpu_ms_per_query_excl_baseline'))})"),
+        ("NS CPU ms/query", lambda r: fmt4(r.get('ns_cpu_ms_per_query'))),
         (f"Mem {mem_unit} avg/top5", lambda r: f"{fmt(r['avg_mem_usage'])}/{fmt(r['top5_avg_mem_usage'])}"),
         ("Net kBps rx/tx", fmt_net),
     ]
@@ -1063,11 +1299,15 @@ def analyse_directories(keyword, base_dir=".", csv_output="results.csv",
             print(f"Use a more specific keyword or --{'collection' if idx == 1 else 'monitor'}.")
             sys.exit(1)
 
-    results = []
+    results, per_algorithm = [], []
     for d, found, mode in plan:
         path = os.path.join(base_dir, d)
         print(f"\nAnalysing directory: {d} (collection: {found}, monitor: {mode})")
-        rows = analyse_ripe(path, mode, tz) if found == "ripe" else analyse_aws(path, mode)
+        if found == "ripe":
+            rows, aggregated = analyse_ripe(path, mode, tz)
+            per_algorithm.extend(aggregated)
+        else:
+            rows = analyse_aws(path, mode)
         if not rows:
             print("No statistics could be calculated for this directory.")
         for row in rows:
@@ -1082,6 +1322,10 @@ def analyse_directories(keyword, base_dir=".", csv_output="results.csv",
         write_outputs(results, csv_output)
     else:
         print("No results.")
+    if per_algorithm:
+        base, ext = os.path.splitext(csv_output)
+        print("\nPer algorithm (all measurements of an algorithm/location together):")
+        write_outputs(per_algorithm, f"{base}_per_algorithm{ext or '.csv'}")
     return results
 
 
