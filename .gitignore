@@ -1,0 +1,14 @@
+.vagrant/*
+.vagrant
+**/.env
+.venv/
+__pycache__/
+*.pyc
+
+# Ignore everything inside Experiments
+Experiments/*
+
+# ...but keep these
+!Experiments/README.md
+!Experiments/scripts/
+!Experiments/public data/
